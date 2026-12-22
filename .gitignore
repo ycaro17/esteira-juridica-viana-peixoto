@@ -14,6 +14,7 @@ pastas_clientes_mapeadas.json
 extrato_consolidado_cache.json
 extrato_gravacoes_esteira.json
 xpaths_pdf_aprendidos.json
+cache_sem_2grau.json
 
 # Python / Ambiente virtual / Ferramentas
 __pycache__/

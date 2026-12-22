@@ -9,6 +9,7 @@ import os
 import re
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from filtro_movimentacoes import movimentacao_no_corte, motivo_data_corte_invalida, parse_data_movimentacao
@@ -1913,6 +1914,7 @@ def consultar_processo_eproc_mg(
         resultado["iguais"] = True
         return resultado
 
+    itens_para_resumo = []
     for ev in eventos_novos:
         if stop_event and stop_event.is_set():
             break
@@ -1924,12 +1926,12 @@ def consultar_processo_eproc_mg(
 
         docs = ev.get("docs") or []
         if not docs:
-            resumo_txt = resumir_fn(desc_ev, desc_ev, modulo, nome_empresa=cliente) if callable(resumir_fn) else desc_ev
-            resultado["pdfs"].append({
+            itens_para_resumo.append({
                 "id_mov": ev_id,
                 "data": ev.get("data") or "",
-                "texto_resumo": resumo_txt or desc_ev,
-                "ref_doc": f"ID({ev_id})",
+                "base_resumo": desc_ev,
+                "tipo_doc": desc_ev,
+                "caminho_pdf": "",
             })
             continue
 
@@ -1992,17 +1994,38 @@ def consultar_processo_eproc_mg(
                             pass
 
             base_resumo = texto_doc or desc_ev
-            resumo_final = (
-                resumir_fn(base_resumo, f"{desc_ev} - {nome_doc}", modulo, nome_empresa=cliente)
-                if callable(resumir_fn)
-                else base_resumo[:350]
-            )
-            resultado["pdfs"].append({
+            itens_para_resumo.append({
                 "id_mov": ev_id,
                 "data": ev.get("data") or "",
-                "texto_resumo": resumo_final or base_resumo[:350],
-                "ref_doc": f"ID({ev_id})",
+                "base_resumo": base_resumo,
+                "tipo_doc": f"{desc_ev} - {nome_doc}",
                 "caminho_pdf": caminho_pdf,
             })
+
+    if itens_para_resumo:
+        if callable(resumir_fn) and len(itens_para_resumo) > 1:
+            with ThreadPoolExecutor(max_workers=5) as _pool_ep:
+                futs_ep = [
+                    _pool_ep.submit(resumir_fn, it_r["base_resumo"], it_r["tipo_doc"], modulo, nome_empresa=cliente)
+                    for it_r in itens_para_resumo
+                ]
+                resumos_ep = [f.result() for f in futs_ep]
+        else:
+            resumos_ep = [
+                resumir_fn(it_r["base_resumo"], it_r["tipo_doc"], modulo, nome_empresa=cliente)
+                if callable(resumir_fn)
+                else it_r["base_resumo"][:350]
+                for it_r in itens_para_resumo
+            ]
+        for it_r, resumo_final in zip(itens_para_resumo, resumos_ep):
+            entry = {
+                "id_mov": it_r["id_mov"],
+                "data": it_r["data"],
+                "texto_resumo": resumo_final or it_r["base_resumo"][:350],
+                "ref_doc": f"ID({it_r['id_mov']})",
+            }
+            if it_r["caminho_pdf"]:
+                entry["caminho_pdf"] = it_r["caminho_pdf"]
+            resultado["pdfs"].append(entry)
 
     return resultado

@@ -288,6 +288,7 @@ def _recortar_texto_para_ia(texto: str, limite_chars: int = 36000) -> str:
 
 _CACHE_PERTINENCIA: dict = {}
 _CACHE_ANALISE_IA: dict = {}
+_lock_cache_ia = threading.Lock()
 
 
 def analisar_e_resumir_documento_ia(
@@ -312,8 +313,9 @@ def analisar_e_resumir_documento_ia(
 
     mod_norm = str(modulo or "RJ/FL").strip().upper()
     chave_analise = (mod_norm, str(tipo_doc or "").strip().lower(), hash(txt))
-    if chave_analise in _CACHE_ANALISE_IA:
-        return _CACHE_ANALISE_IA[chave_analise]
+    with _lock_cache_ia:
+        if chave_analise in _CACHE_ANALISE_IA:
+            return _CACHE_ANALISE_IA[chave_analise]
 
     schema = {
         "type": "OBJECT",
@@ -349,19 +351,19 @@ def analisar_e_resumir_documento_ia(
         "resumo_andamento": str(dados.get("resumo_andamento") or "").strip(),
         "indica_encerramento": bool(dados.get("indica_encerramento", False)),
     }
-    if len(_CACHE_ANALISE_IA) > 1500:
-        _CACHE_ANALISE_IA.clear()
-    _CACHE_ANALISE_IA[chave_analise] = resultado
-
     info_pert = {"pertinente": resultado["pertinente"], "motivo": resultado["motivo"]}
-    if len(_CACHE_PERTINENCIA) > 2000:
-        _CACHE_PERTINENCIA.clear()
-    _CACHE_PERTINENCIA[(mod_norm, hash(txt))] = info_pert
-    if resultado["resumo_andamento"]:
-        _CACHE_PERTINENCIA[(mod_norm, hash(resultado["resumo_andamento"]))] = info_pert
-        txt_24k = _recortar_texto_para_ia(texto, limite_chars=24000)
-        if txt_24k:
-            _CACHE_PERTINENCIA[(mod_norm, hash(txt_24k))] = info_pert
+    txt_24k = _recortar_texto_para_ia(texto, limite_chars=24000) if resultado["resumo_andamento"] else ""
+    with _lock_cache_ia:
+        if len(_CACHE_ANALISE_IA) > 1500:
+            _CACHE_ANALISE_IA.clear()
+        _CACHE_ANALISE_IA[chave_analise] = resultado
+        if len(_CACHE_PERTINENCIA) > 2000:
+            _CACHE_PERTINENCIA.clear()
+        _CACHE_PERTINENCIA[(mod_norm, hash(txt))] = info_pert
+        if resultado["resumo_andamento"]:
+            _CACHE_PERTINENCIA[(mod_norm, hash(resultado["resumo_andamento"]))] = info_pert
+            if txt_24k:
+                _CACHE_PERTINENCIA[(mod_norm, hash(txt_24k))] = info_pert
     return resultado
 
 
@@ -455,12 +457,13 @@ def analisar_imagem_documento_ia(
         "data_ato": str(dados.get("data_ato") or "").strip(),
     }
     if resultado["resumo_andamento"]:
-        if len(_CACHE_PERTINENCIA) > 2000:
-            _CACHE_PERTINENCIA.clear()
-        _CACHE_PERTINENCIA[(mod_norm, hash(resultado["resumo_andamento"]))] = {
-            "pertinente": resultado["pertinente"],
-            "motivo": resultado["motivo"],
-        }
+        with _lock_cache_ia:
+            if len(_CACHE_PERTINENCIA) > 2000:
+                _CACHE_PERTINENCIA.clear()
+            _CACHE_PERTINENCIA[(mod_norm, hash(resultado["resumo_andamento"]))] = {
+                "pertinente": resultado["pertinente"],
+                "motivo": resultado["motivo"],
+            }
     return resultado
 
 
@@ -480,8 +483,9 @@ def classificar_pertinencia_ia(
 
     mod_norm = str(modulo or "RJ/FL").strip().upper()
     chave_cache = (mod_norm, hash(txt))
-    if chave_cache in _CACHE_PERTINENCIA:
-        return _CACHE_PERTINENCIA[chave_cache]
+    with _lock_cache_ia:
+        if chave_cache in _CACHE_PERTINENCIA:
+            return _CACHE_PERTINENCIA[chave_cache]
 
     schema = {
         "type": "OBJECT",
@@ -515,9 +519,10 @@ def classificar_pertinencia_ia(
         "pertinente": bool(dados.get("pertinente", False)),
         "motivo": str(dados.get("motivo") or "").strip(),
     }
-    if len(_CACHE_PERTINENCIA) > 2000:
-        _CACHE_PERTINENCIA.clear()
-    _CACHE_PERTINENCIA[chave_cache] = resultado
+    with _lock_cache_ia:
+        if len(_CACHE_PERTINENCIA) > 2000:
+            _CACHE_PERTINENCIA.clear()
+        _CACHE_PERTINENCIA[chave_cache] = resultado
     return resultado
 
 

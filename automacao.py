@@ -21,6 +21,7 @@ import unicodedata
 import urllib.parse
 import functools
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import pandas as pd
 import docx
@@ -55,6 +56,185 @@ def _log_step(step_num: int, total: int, acao: str, detalhes: str = "") -> None:
     if detalhes:
         msg += f" - {detalhes}"
     logger.info(msg)
+
+
+_SISTEMAS_REUSO_ABA = ("pje", "esaj", "eproc", "projudi")
+DIAS_CACHE_SEM_2GRAU = 15
+_PASTA_BASE_AUTOMACAO = os.path.dirname(os.path.abspath(__file__))
+ARQUIVO_CACHE_SEM_2GRAU = os.path.join(_PASTA_BASE_AUTOMACAO, "cache_sem_2grau.json")
+
+
+def _carregar_cache_sem_2grau(arquivo: str = ARQUIVO_CACHE_SEM_2GRAU) -> dict:
+    """Carrega o cache de processos confirmados sem 2º Grau nos últimos 15 dias."""
+    if not os.path.exists(arquivo):
+        return {}
+    try:
+        with open(arquivo, "r", encoding="utf-8") as f:
+            dados = json.load(f)
+        return dados if isinstance(dados, dict) else {}
+    except Exception:
+        return {}
+
+
+def _salvar_cache_sem_2grau(cache: dict, arquivo: str = ARQUIVO_CACHE_SEM_2GRAU) -> None:
+    """Persiste o cache de processos confirmados sem 2º Grau."""
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(arquivo)), exist_ok=True)
+        with open(arquivo, "w", encoding="utf-8") as f:
+            json.dump(cache or {}, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _chave_cache_sem_2grau(sistema: str, uf: str, numero_processo: str) -> str:
+    dig = extrair_apenas_digitos(numero_processo) or str(numero_processo or "").strip()
+    return f"{str(sistema or '').strip().lower()}|{str(uf or '').strip().upper()}|{dig}"
+
+
+def _processo_tem_indicio_2grau(proc: dict, numero_processo: str) -> bool:
+    """Retorna True se o número (.0000) ou o relatório Word indicar atuação em 2º Grau."""
+    dig = extrair_apenas_digitos(numero_processo)
+    if len(dig) == 20 and dig.endswith("0000"):
+        return True
+    if not isinstance(proc, dict):
+        return False
+    if str(proc.get("ultima_data_2g") or "").strip() or str(proc.get("ultimo_id_2g") or "").strip():
+        return True
+    texto_check = " ".join(
+        str(proc.get(k) or "")
+        for k in ("tipo", "classe", "comarca", "ultima_movimentacao", "ultima_mov_2g", "cabecalho")
+    )
+    texto_comp = normalizar_para_comparacao(texto_check)
+    termos = (
+        "2º GRAU",
+        "2O GRAU",
+        "2 GRAU",
+        "SEGUNDO GRAU",
+        "AGRAVO",
+        "APELACAO",
+        "RECURSO",
+        "EMBARGOS DE DECLARACAO",
+        "TURMA RECURSAL",
+        "CAMARA",
+        "DESEMBARGADOR",
+    )
+    if any(t in texto_comp for t in termos):
+        return True
+    return bool(re.search(r"\b2[ºO°]?\s*G\b", texto_comp))
+
+
+def _cache_sem_2grau_ativo(
+    cache: dict,
+    sistema: str,
+    uf: str,
+    numero_processo: str,
+    proc: dict = None,
+    *,
+    forcar_indisponiveis: bool = False,
+    modo_inicio: str = "",
+    dias_validade: int = DIAS_CACHE_SEM_2GRAU,
+    agora=None,
+) -> bool:
+    """Retorna True apenas se o 2º Grau foi confirmado inexistente nos últimos 15 dias e não há indício de 2º Grau."""
+    if forcar_indisponiveis or str(modo_inicio or "").strip().lower() == "reprocessar_erros":
+        return False
+    if _processo_tem_indicio_2grau(proc, numero_processo):
+        return False
+    chave = _chave_cache_sem_2grau(sistema, uf, numero_processo)
+    reg = (cache or {}).get(chave)
+    if not isinstance(reg, dict):
+        return False
+    data_str = str(reg.get("confirmado_em") or "").strip()
+    if not data_str:
+        return False
+    try:
+        dt_conf = datetime.strptime(data_str[:10], "%Y-%m-%d").date()
+    except Exception:
+        return False
+    hoje = agora.date() if isinstance(agora, datetime) else (agora or datetime.now().date())
+    idade = (hoje - dt_conf).days
+    return 0 <= idade < int(dias_validade)
+
+
+def _registrar_cache_sem_2grau(
+    cache: dict,
+    sistema: str,
+    uf: str,
+    numero_processo: str,
+    confirmado: bool,
+    agora=None,
+) -> bool:
+    """Atualiza em memória o registro de 2º Grau inexistente; retorna True se alterou."""
+    if not isinstance(cache, dict):
+        return False
+    chave = _chave_cache_sem_2grau(sistema, uf, numero_processo)
+    if confirmado:
+        hoje_dt = agora.date() if isinstance(agora, datetime) else (agora or datetime.now().date())
+        hoje_str = hoje_dt.strftime("%Y-%m-%d")
+        atual = cache.get(chave)
+        if isinstance(atual, dict) and atual.get("confirmado_em") == hoje_str:
+            return False
+        cache[chave] = {"confirmado_em": hoje_str}
+        return True
+    if chave in cache:
+        cache.pop(chave, None)
+        return True
+    return False
+
+
+def _url_parece_sessao_expirada(url: str) -> bool:
+    u = str(url or "").strip().lower()
+    if not u:
+        return True
+    indicadores = (
+        "sso.cloud.pje",
+        "/login.seam",
+        "login.action",
+        "acao=principal_sigilo",
+        "erro_sessao",
+        "sessaoexpirada",
+        "sessao_expirada",
+        "acesso-negado",
+        "nao-autenticado",
+        "whom.adv.br",
+    )
+    return any(ind in u for ind in indicadores) or u.rstrip("/").endswith("/login")
+
+
+def _preparar_aba_reutilizada_portal(page, sistema: str, url_inicio: str = "") -> bool:
+    """Reposiciona uma aba reaproveitada (Eproc/Projudi/e-SAJ/PJe) na tela inicial/pesquisa antes da próxima consulta."""
+    if page is None or isinstance(page, str):
+        return False
+    try:
+        if page.is_closed():
+            return False
+    except Exception:
+        return False
+    sis = str(sistema or "").strip().lower()
+    if sis == "pje":
+        return not _url_parece_sessao_expirada(getattr(page, "url", ""))
+    try:
+        url_atual = str(getattr(page, "url", "") or "")
+        if _url_parece_sessao_expirada(url_atual):
+            return False
+        if url_inicio:
+            url_norm_atual = url_atual.split("#")[0].rstrip("/")
+            url_norm_ini = str(url_inicio).split("#")[0].rstrip("/")
+            if url_norm_atual != url_norm_ini:
+                page.goto(url_inicio, wait_until="domcontentloaded", timeout=20000)
+                try:
+                    page.wait_for_timeout(400)
+                except Exception:
+                    pass
+        elif sis == "eproc":
+            link_painel = page.locator("a[href*='acao=painel_adv_listar'][href*='hash=']").first
+            if link_painel.count() > 0:
+                link_painel.click(timeout=8000)
+                page.wait_for_load_state("domcontentloaded", timeout=15000)
+        url_final = str(getattr(page, "url", "") or "")
+        return not _url_parece_sessao_expirada(url_final)
+    except Exception:
+        return False
 
 
 def _log_detalhe(texto: str) -> None:
@@ -213,6 +393,9 @@ def _obter_callback_pasta_cliente():
     return globals().get("_CALLBACK_PASTA_CLIENTE")
 
 
+import threading
+
+_LOCK_PASTAS_MAPEADAS = threading.Lock()
 _CALLBACK_PASTA_CLIENTE = None
 ARQUIVO_PASTAS_MAPEADAS = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -220,7 +403,7 @@ ARQUIVO_PASTAS_MAPEADAS = os.path.join(
 )
 
 
-def _carregar_pastas_mapeadas() -> dict:
+def _ler_pastas_mapeadas_sem_lock() -> dict:
     try:
         if os.path.exists(ARQUIVO_PASTAS_MAPEADAS):
             with open(ARQUIVO_PASTAS_MAPEADAS, "r", encoding="utf-8") as f:
@@ -230,6 +413,11 @@ def _carregar_pastas_mapeadas() -> dict:
     except Exception:
         pass
     return {}
+
+
+def _carregar_pastas_mapeadas() -> dict:
+    with _LOCK_PASTAS_MAPEADAS:
+        return _ler_pastas_mapeadas_sem_lock()
 
 
 def _chaves_pasta_mapeada(empresa: str, cnpj: str, modulo: str) -> list:
@@ -249,14 +437,15 @@ def _chaves_pasta_mapeada(empresa: str, cnpj: str, modulo: str) -> list:
 def _salvar_pasta_mapeada(empresa: str, cnpj: str, modulo: str, caminho: str) -> None:
     if not caminho or not os.path.isdir(caminho):
         return
-    dados = _carregar_pastas_mapeadas()
-    for chave in _chaves_pasta_mapeada(empresa, cnpj, modulo):
-        dados[chave] = caminho
-    try:
-        with open(ARQUIVO_PASTAS_MAPEADAS, "w", encoding="utf-8") as f:
-            json.dump(dados, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"  [AVISO PASTA] Falha ao salvar mapeamento de pasta: {e}")
+    with _LOCK_PASTAS_MAPEADAS:
+        dados = _ler_pastas_mapeadas_sem_lock()
+        for chave in _chaves_pasta_mapeada(empresa, cnpj, modulo):
+            dados[chave] = caminho
+        try:
+            with open(ARQUIVO_PASTAS_MAPEADAS, "w", encoding="utf-8") as f:
+                json.dump(dados, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"  [AVISO PASTA] Falha ao salvar mapeamento de pasta: {e}")
 
 
 def _obter_pasta_mapeada(empresa: str, cnpj: str, modulo: str) -> str | None:
@@ -7841,6 +8030,91 @@ def _executar_esteira_com_gui(
         estados_1x1_vistos = set()
 
         total_clientes = len(lista_clientes)
+
+        # Pré-carregamento paralelo de pastas de rede e arquivos Word para acelerar a Fase 1.
+        # Não abre popups nem força resolução de PermissionError aqui; se precisar de UI, cai no fluxo principal.
+        prefetched_pastas = {}
+
+        def _prefetch_cliente_pasta_e_word(item_cli):
+            emp_p = item_cli["empresa"]
+            cnpj_p = item_cli["cnpj"]
+            if stop_event and stop_event.is_set():
+                return None
+            snap_cli = _obter_cliente_snapshot(snapshot_diario, emp_p, cnpj_p)
+            if snap_cli:
+                arq_snap = snap_cli.get("arquivo_relatorio")
+                if snap_cli.get("caminho_relatorio") and arq_snap and os.path.isfile(arq_snap):
+                    return None
+            try:
+                caminho_org_p = _obter_caminho_word_organizado(emp_p, modulo) if somente_pasta_nova else ""
+                if somente_pasta_nova and caminho_org_p and os.path.exists(caminho_org_p):
+                    caminho_rel_p = os.path.dirname(caminho_org_p)
+                    arq_novo_p = caminho_org_p
+                else:
+                    caminho_rel_p = localizar_pasta_relatorio_juridico(
+                        emp_p, cnpj_p, modulo=modulo, permitir_popup=False
+                    )
+                    if not caminho_rel_p:
+                        return None
+                    if somente_pasta_nova:
+                        caminho_fixo_p = (
+                            _obter_caminho_word_organizado(emp_p, modulo)
+                            if not AMBIENTE_TESTE
+                            else ""
+                        )
+                        if caminho_fixo_p and os.path.exists(caminho_fixo_p):
+                            arq_novo_p = caminho_fixo_p
+                            caminho_rel_p = os.path.dirname(arq_novo_p)
+                        else:
+                            arq_base_p = localizar_ultimo_relatorio(
+                                caminho_rel_p,
+                                ignorar_hoje=(modo_inicio == "primeira_vez_hoje"),
+                            )
+                            if arq_base_p and not AMBIENTE_TESTE:
+                                arq_novo_p = _espelhar_word_pasta_organizada(arq_base_p, emp_p, modulo) or arq_base_p
+                                caminho_rel_p = os.path.dirname(arq_novo_p)
+                            else:
+                                arq_novo_p = arq_base_p
+                    else:
+                        arq_novo_p, _ = obter_e_duplicar_ultimo_relatorio(
+                            caminho_rel_p,
+                            ignorar_hoje=(modo_inicio == "primeira_vez_hoje"),
+                        )
+                if not arq_novo_p:
+                    return None
+                procs_p = extrair_processos_do_relatorio(arq_novo_p, modulo=modulo)
+                return (caminho_rel_p, arq_novo_p, procs_p)
+            except Exception:
+                return None
+
+        itens_para_prefetch = [
+            it for it in lista_clientes
+            if not (
+                (snap := _obter_cliente_snapshot(snapshot_diario, it["empresa"], it["cnpj"]))
+                and snap.get("caminho_relatorio")
+                and snap.get("arquivo_relatorio")
+                and os.path.isfile(snap.get("arquivo_relatorio"))
+            )
+        ]
+        if len(itens_para_prefetch) > 1 and not (stop_event and stop_event.is_set()):
+            print(
+                f"[FASE 1] Pré-carregando {len(itens_para_prefetch)} pasta(s)/Word(s) em paralelo..."
+            )
+            with ThreadPoolExecutor(max_workers=min(6, len(itens_para_prefetch))) as pool_pref:
+                futs_pref = {
+                    pool_pref.submit(_prefetch_cliente_pasta_e_word, it): (it["empresa"], it["cnpj"])
+                    for it in itens_para_prefetch
+                }
+                for fut, chave_p in futs_pref.items():
+                    if stop_event and stop_event.is_set():
+                        break
+                    try:
+                        res_pref = fut.result()
+                        if res_pref is not None:
+                            prefetched_pastas[chave_p] = res_pref
+                    except Exception:
+                        pass
+
         for idx_cli, item in enumerate(lista_clientes, 1):
             if stop_event and stop_event.is_set():
                 interrompido = True
@@ -7896,77 +8170,82 @@ def _executar_esteira_com_gui(
                         "Excel e Word não serão relidos para montar a lista."
                     )
             if not cliente_snapshot:
-                caminho_org = _obter_caminho_word_organizado(empresa, modulo) if somente_pasta_nova else ""
-                if somente_pasta_nova and caminho_org and os.path.exists(caminho_org):
-                    caminho_rel = os.path.dirname(caminho_org)
-                    arq_novo = caminho_org
+                pref_hit = prefetched_pastas.get((empresa, cnpj))
+                if pref_hit is not None:
+                    caminho_rel, arq_novo, processos_doc = pref_hit
                     pular_cliente = False
                 else:
-                    caminho_rel = localizar_pasta_relatorio_juridico(
-                        empresa, cnpj, modulo=modulo
-                    )
-                    if not caminho_rel:
-                        print(f"  [PASTA NÃO ENCONTRADA] {empresa} (CNPJ: {cnpj or 'N/I'}) -> Ficará pendente para o Checkpoint.")
-                        erros_por_tribunal["Rede / Pasta não encontrada"] += 1
-                        pastas_nao_encontradas.append({"empresa": empresa, "cnpj": cnpj})
-                        registrar_pasta_nao_encontrada(empresa, cnpj, data_hoje_formatada)
-                        registro_clientes_geral[empresa]["status"] = "PASTA NÃO ENCONTRADA"
-                        registro_clientes_geral[empresa]["observacao"] = "Pasta não localizada na rede (pendente para checkpoint)"
-                        continue
+                    caminho_org = _obter_caminho_word_organizado(empresa, modulo) if somente_pasta_nova else ""
+                    if somente_pasta_nova and caminho_org and os.path.exists(caminho_org):
+                        caminho_rel = os.path.dirname(caminho_org)
+                        arq_novo = caminho_org
+                        pular_cliente = False
+                    else:
+                        caminho_rel = localizar_pasta_relatorio_juridico(
+                            empresa, cnpj, modulo=modulo
+                        )
+                        if not caminho_rel:
+                            print(f"  [PASTA NÃO ENCONTRADA] {empresa} (CNPJ: {cnpj or 'N/I'}) -> Ficará pendente para o Checkpoint.")
+                            erros_por_tribunal["Rede / Pasta não encontrada"] += 1
+                            pastas_nao_encontradas.append({"empresa": empresa, "cnpj": cnpj})
+                            registrar_pasta_nao_encontrada(empresa, cnpj, data_hoje_formatada)
+                            registro_clientes_geral[empresa]["status"] = "PASTA NÃO ENCONTRADA"
+                            registro_clientes_geral[empresa]["observacao"] = "Pasta não localizada na rede (pendente para checkpoint)"
+                            continue
 
-                    arq_novo = None
-                    pular_cliente = False
-                    while True:
-                        try:
-                            if somente_pasta_nova:
-                                caminho_fixo_org = (
-                                    _obter_caminho_word_organizado(empresa, modulo)
-                                    if not AMBIENTE_TESTE
-                                    else ""
-                                )
-                                if caminho_fixo_org and os.path.exists(caminho_fixo_org):
-                                    arq_novo = caminho_fixo_org
-                                    caminho_rel = os.path.dirname(arq_novo)
+                        arq_novo = None
+                        pular_cliente = False
+                        while True:
+                            try:
+                                if somente_pasta_nova:
+                                    caminho_fixo_org = (
+                                        _obter_caminho_word_organizado(empresa, modulo)
+                                        if not AMBIENTE_TESTE
+                                        else ""
+                                    )
+                                    if caminho_fixo_org and os.path.exists(caminho_fixo_org):
+                                        arq_novo = caminho_fixo_org
+                                        caminho_rel = os.path.dirname(arq_novo)
+                                    else:
+                                        arq_base = localizar_ultimo_relatorio(
+                                            caminho_rel,
+                                            ignorar_hoje=(modo_inicio == "primeira_vez_hoje"),
+                                        )
+                                        if arq_base and not AMBIENTE_TESTE:
+                                            arq_novo = _espelhar_word_pasta_organizada(arq_base, empresa, modulo) or arq_base
+                                            caminho_rel = os.path.dirname(arq_novo)
+                                        else:
+                                            arq_novo = arq_base
                                 else:
-                                    arq_base = localizar_ultimo_relatorio(
+                                    arq_novo, _ = obter_e_duplicar_ultimo_relatorio(
                                         caminho_rel,
                                         ignorar_hoje=(modo_inicio == "primeira_vez_hoje"),
                                     )
-                                    if arq_base and not AMBIENTE_TESTE:
-                                        arq_novo = _espelhar_word_pasta_organizada(arq_base, empresa, modulo) or arq_base
-                                        caminho_rel = os.path.dirname(arq_novo)
-                                    else:
-                                        arq_novo = arq_base
-                            else:
-                                arq_novo, _ = obter_e_duplicar_ultimo_relatorio(
-                                    caminho_rel,
-                                    ignorar_hoje=(modo_inicio == "primeira_vez_hoje"),
-                                )
-                            break
-                        except PermissionError:
-                            if perguntar_pular_cb and perguntar_pular_cb(empresa, caminho_rel):
-                                pular_cliente = True
                                 break
-                            time.sleep(2)
+                            except PermissionError:
+                                if perguntar_pular_cb and perguntar_pular_cb(empresa, caminho_rel):
+                                    pular_cliente = True
+                                    break
+                                time.sleep(2)
 
-                if pular_cliente or not arq_novo:
-                    erros_por_tribunal["Word / Arquivo bloqueado ou ausente"] += 1
-                    erros_detalhados.append({
-                        "sistema": "WORD",
-                        "uf": "-",
-                        "grau": "-",
-                        "cliente": empresa,
-                        "numero_processo": "-",
-                        "motivo": f"Arquivo Word bloqueado ou ausente em: {caminho_rel}",
-                        "acao_humana": "Pulado",
-                        "anotacao": "",
-                    })
-                    registro_clientes_geral[empresa]["status"] = "ERRO - WORD BLOQUEADO/AUSENTE"
-                    registro_clientes_geral[empresa]["endereco_pasta"] = caminho_rel
-                    registro_clientes_geral[empresa]["observacao"] = "Arquivo Word bloqueado ou ausente na pasta"
-                    continue
+                    if pular_cliente or not arq_novo:
+                        erros_por_tribunal["Word / Arquivo bloqueado ou ausente"] += 1
+                        erros_detalhados.append({
+                            "sistema": "WORD",
+                            "uf": "-",
+                            "grau": "-",
+                            "cliente": empresa,
+                            "numero_processo": "-",
+                            "motivo": f"Arquivo Word bloqueado ou ausente em: {caminho_rel}",
+                            "acao_humana": "Pulado",
+                            "anotacao": "",
+                        })
+                        registro_clientes_geral[empresa]["status"] = "ERRO - WORD BLOQUEADO/AUSENTE"
+                        registro_clientes_geral[empresa]["endereco_pasta"] = caminho_rel
+                        registro_clientes_geral[empresa]["observacao"] = "Arquivo Word bloqueado ou ausente na pasta"
+                        continue
 
-                processos_doc = extrair_processos_do_relatorio(arq_novo, modulo=modulo)
+                    processos_doc = extrair_processos_do_relatorio(arq_novo, modulo=modulo)
                 cliente_snapshot = {
                     "empresa": empresa,
                     "cnpj": cnpj,
@@ -8198,9 +8477,12 @@ def _executar_esteira_com_gui(
             context = browser.contexts[0]
             print("[OK] Conectado ao Microsoft Edge (porta 9222).")
 
-            # Item 3: reutiliza a página do PJe por bloco (UF + grau) para
-            # processar vários processos sem reabrir o tribunal a cada um.
+            # Item 3: reutiliza a página dos portais (PJe / Eproc / Projudi / e-SAJ) por bloco (UF + grau)
+            # para processar vários processos sem reabrir o tribunal via Whom a cada um.
             cache_paginas_pje = {}
+            cache_urls_inicio_pagina = {}
+            cache_sem_2grau = _carregar_cache_sem_2grau()
+            cache_sem_2grau_sujo = False
             bloco_paginas_atual = None
             contador_sucessos_tempo_real = 0
             contador_erros_tempo_real = 0
@@ -8246,6 +8528,7 @@ def _executar_esteira_com_gui(
                         except Exception:
                             pass
                     cache_paginas_pje.clear()
+                    cache_urls_inicio_pagina.clear()
                     bloco_paginas_atual = chave_bloco_paginas
 
                 # --- OTIMIZAÇÃO: se o processo já foi encontrado em outro sistema para esta UF,
@@ -8336,6 +8619,7 @@ def _executar_esteira_com_gui(
                 detalhes_antes_proc = len(erros_detalhados)
                 tentativas_falha_processo = 0
                 relogin_esaj_feito = False
+                relogin_cache_unificado_feito = False
                 pular_processo = False
                 processo_nao_encontrado_manual = False
                 processo_nao_encontrado_confirmado_portal = False
@@ -8529,53 +8813,79 @@ def _executar_esteira_com_gui(
                                 if len(graus_consulta) == 1
                                 else "1º e 2º"
                             )
-                            termo_whom, filtro_whom, cand_whom = _obter_parametros_acesso_whom(sistema, uf, "1")
-                            pg = acessar_portal_whom(
-                                context, termo_whom, filtro_extra=filtro_whom,
-                                forcar_indisponiveis=forcar_indisponiveis,
-                                sistema=sistema, uf=uf, grau=grau_whom,
-                                numero_processo=num_proc, cliente=empresa,
-                                candidatos_adicionais=cand_whom,
-                                stop_event=stop_event,
-                            )
-                            if pg in (
-                                "STATUS_AMARELO", "STATUS_VERMELHO", "STATUS_DESCONHECIDO",
-                                "STATUS_SEM_TRIBUNAL", "STATUS_FALHA_AUTENTICACAO",
-                                "STATUS_PULAR_TRIBUNAL",
-                            ):
-                                if pg == "STATUS_PULAR_TRIBUNAL":
+                            chave_pagina_unificada = (sistema, uf, str(grau_whom))
+                            pg = cache_paginas_pje.get(chave_pagina_unificada)
+                            pg_era_do_cache = False
+                            if pg is not None and (isinstance(pg, str) or pg.is_closed()):
+                                cache_paginas_pje.pop(chave_pagina_unificada, None)
+                                cache_urls_inicio_pagina.pop(chave_pagina_unificada, None)
+                                pg = None
+                            if pg is not None:
+                                if _preparar_aba_reutilizada_portal(
+                                    pg,
+                                    sistema,
+                                    cache_urls_inicio_pagina.get(chave_pagina_unificada, ""),
+                                ):
+                                    pg_era_do_cache = True
+                                else:
+                                    cache_paginas_pje.pop(chave_pagina_unificada, None)
+                                    cache_urls_inicio_pagina.pop(chave_pagina_unificada, None)
+                                    _fechar_pagina_cache(pg)
+                                    pg = None
+                            if pg is None:
+                                termo_whom, filtro_whom, cand_whom = _obter_parametros_acesso_whom(sistema, uf, "1")
+                                pg = acessar_portal_whom(
+                                    context, termo_whom, filtro_extra=filtro_whom,
+                                    forcar_indisponiveis=forcar_indisponiveis,
+                                    sistema=sistema, uf=uf, grau=grau_whom,
+                                    numero_processo=num_proc, cliente=empresa,
+                                    candidatos_adicionais=cand_whom,
+                                    preservar_paginas=list(cache_paginas_pje.values()),
+                                    stop_event=stop_event,
+                                )
+                                if pg in (
+                                    "STATUS_AMARELO", "STATUS_VERMELHO", "STATUS_DESCONHECIDO",
+                                    "STATUS_SEM_TRIBUNAL", "STATUS_FALHA_AUTENTICACAO",
+                                    "STATUS_PULAR_TRIBUNAL",
+                                ):
+                                    if pg == "STATUS_PULAR_TRIBUNAL":
+                                        salvar_checkpoint(
+                                            _checkpoint_processo(
+                                                "INDISPONIVEL", empresa, sistema, uf, num_proc,
+                                                "TRIBUNAL_PULADO",
+                                            ),
+                                            data_hoje_formatada,
+                                        )
+                                        teve_erro_real = True
+                                        ctrl_cli["teve_erro"] = True
+                                        break
+                                    _tratar_status_whom(pg, sistema, uf, grau_whom, empresa, num_proc, ctrl_cli)
+                                    tribunal_ausente_whom = pg == "STATUS_SEM_TRIBUNAL"
+                                    break
+                                if not pg:
+                                    tentativas_falha_processo += 1
+                                    dec = _consultar_intervencao_humana(
+                                        intervencao_erro_cb, stop_event, sistema, uf, grau_whom, empresa, num_proc,
+                                        f"Falha ao abrir {termo_whom} no Whom.", erros_detalhados,
+                                        tentativa=tentativas_falha_processo,
+                                    )
+                                    if dec == "REPETIR":
+                                        continue
                                     salvar_checkpoint(
                                         _checkpoint_processo(
                                             "INDISPONIVEL", empresa, sistema, uf, num_proc,
-                                            "TRIBUNAL_PULADO",
+                                            "ERRO_PORTAL", grau_whom,
                                         ),
                                         data_hoje_formatada,
                                     )
-                                    teve_erro_real = True
                                     ctrl_cli["teve_erro"] = True
+                                    erros_por_tribunal[f"{sistema.upper()} {uf}"] += 1
                                     break
-                                _tratar_status_whom(pg, sistema, uf, grau_whom, empresa, num_proc, ctrl_cli)
-                                tribunal_ausente_whom = pg == "STATUS_SEM_TRIBUNAL"
-                                break
-                            if not pg:
-                                tentativas_falha_processo += 1
-                                dec = _consultar_intervencao_humana(
-                                    intervencao_erro_cb, stop_event, sistema, uf, grau_whom, empresa, num_proc,
-                                    f"Falha ao abrir {termo_whom} no Whom.", erros_detalhados,
-                                    tentativa=tentativas_falha_processo,
-                                )
-                                if dec == "REPETIR":
-                                    continue
-                                salvar_checkpoint(
-                                    _checkpoint_processo(
-                                        "INDISPONIVEL", empresa, sistema, uf, num_proc,
-                                        "ERRO_PORTAL", grau_whom,
-                                    ),
-                                    data_hoje_formatada,
-                                )
-                                ctrl_cli["teve_erro"] = True
-                                erros_por_tribunal[f"{sistema.upper()} {uf}"] += 1
-                                break
+                                cache_paginas_pje[chave_pagina_unificada] = pg
+                                try:
+                                    cache_urls_inicio_pagina[chave_pagina_unificada] = str(pg.url or "")
+                                except Exception:
+                                    pass
 
                             try:
                                 if sistema == "esaj" and not relogin_esaj_feito:
@@ -8589,7 +8899,10 @@ def _executar_esteira_com_gui(
                                                 f"  [ESAJ {uf}] Cabeçalho exibiu 'Identifique-se' (não logado); "
                                                 "fechando aba e reautenticando via Whom..."
                                             )
+                                            cache_paginas_pje.pop(chave_pagina_unificada, None)
+                                            cache_urls_inicio_pagina.pop(chave_pagina_unificada, None)
                                             _fechar_pagina_cache(pg)
+                                            pg = None
                                             continue
                                     except Exception:
                                         pass
@@ -8606,6 +8919,25 @@ def _executar_esteira_com_gui(
                                     if stop_event and stop_event.is_set():
                                         interrompido = True
                                         break
+                                    if (
+                                        str(grau) == "2"
+                                        and not encontrou_em_algum_grau
+                                        and _cache_sem_2grau_ativo(
+                                            cache_sem_2grau,
+                                            sistema,
+                                            uf,
+                                            num_proc,
+                                            proc,
+                                            forcar_indisponiveis=forcar_indisponiveis,
+                                            modo_inicio=modo_inicio,
+                                        )
+                                    ):
+                                        print(
+                                            f"  [CACHE 2ºG {sistema.upper()} {uf}] 2º Grau já confirmado inexistente há menos de "
+                                            f"{DIAS_CACHE_SEM_2GRAU} dias; pulando 2º Grau de {num_proc}."
+                                        )
+                                        processo_nao_encontrado_confirmado_portal = True
+                                        continue
                                     cursor_diario = _obter_cursor_snapshot(
                                         ctrl_cli["snapshot_cliente"],
                                         sistema,
@@ -8646,7 +8978,17 @@ def _executar_esteira_com_gui(
                                             break
                                         if res_ext.get("sem_processo"):
                                             processo_nao_encontrado_confirmado_portal = True
+                                            if str(grau) == "2":
+                                                if _registrar_cache_sem_2grau(
+                                                    cache_sem_2grau, sistema, uf, num_proc, True
+                                                ):
+                                                    cache_sem_2grau_sujo = True
                                         else:
+                                            if str(grau) == "2":
+                                                if _registrar_cache_sem_2grau(
+                                                    cache_sem_2grau, sistema, uf, num_proc, False
+                                                ):
+                                                    cache_sem_2grau_sujo = True
                                             if not res_ext.get("erro_detalhe"):
                                                 ctrl_cli["cursores_pendentes"].append(
                                                     _cursor_pendente_receita(
@@ -8712,6 +9054,11 @@ def _executar_esteira_com_gui(
                                         )
                                         if esaj_nao_encontrado_grau:
                                             processo_nao_encontrado_confirmado_portal = True
+                                            if str(grau) == "2":
+                                                if _registrar_cache_sem_2grau(
+                                                    cache_sem_2grau, sistema, uf, num_proc, True
+                                                ):
+                                                    cache_sem_2grau_sujo = True
                                         elif not erro_fb and sistema == "esaj":
                                             res_ext = {}
                                             if _extrair_autos_esaj(
@@ -8725,6 +9072,11 @@ def _executar_esteira_com_gui(
                                                 stop_event=stop_event,
                                             ):
                                                 encontrou_em_algum_grau = True
+                                                if str(grau) == "2":
+                                                    if _registrar_cache_sem_2grau(
+                                                        cache_sem_2grau, sistema, uf, num_proc, False
+                                                    ):
+                                                        cache_sem_2grau_sujo = True
                                                 registrar_processo_encontrado_cruzado(num_proc, uf, empresa)
                                                 linhas_rec, qtd_rec = _montar_linhas_word_receita(
                                                     res_ext, proc, grau, data_hoje_formatada
@@ -8780,6 +9132,27 @@ def _executar_esteira_com_gui(
                                             motivo_erro_esaj, page=pg
                                         )
 
+                                if cache_sem_2grau_sujo:
+                                    _salvar_cache_sem_2grau(cache_sem_2grau)
+                                    cache_sem_2grau_sujo = False
+
+                                if (
+                                    teve_erro_real
+                                    and not encontrou_em_algum_grau
+                                    and pg_era_do_cache
+                                    and not relogin_cache_unificado_feito
+                                ):
+                                    relogin_cache_unificado_feito = True
+                                    print(
+                                        f"  [{sistema.upper()} {uf}] Aba reaproveitada falhou ou expirou; "
+                                        "reabrindo automaticamente via Whom..."
+                                    )
+                                    cache_paginas_pje.pop(chave_pagina_unificada, None)
+                                    cache_urls_inicio_pagina.pop(chave_pagina_unificada, None)
+                                    _fechar_pagina_cache(pg)
+                                    pg = None
+                                    continue
+
                                 if teve_erro_real and not encontrou_em_algum_grau:
                                     motivo_final = motivo_erro_esaj if 'motivo_erro_esaj' in locals() else f"Falha na consulta/receita do {sistema.upper()} {uf}."
                                     dec = _consultar_intervencao_humana(
@@ -8804,7 +9177,7 @@ def _executar_esteira_com_gui(
                                             f"  [{sistema.upper()} {uf}] Processo {num_proc} já encontrado em outro sistema; "
                                             f"não conta como não localizado (falso positivo)."
                                         )
-                                    elif locals().get("processo_nao_encontrado_confirmado_portal") or len(graus_disponiveis) < 2:
+                                    elif locals().get("processo_nao_encontrado_confirmado_portal") or len(graus_consulta) < 2:
                                         motivo_nl = f"Processo nao encontrado em {descricao_graus} Grau no {sistema.upper()} {uf} (confirmado pelo portal)." if locals().get("processo_nao_encontrado_confirmado_portal") else f"Processo nao encontrado em {descricao_graus} Grau no {sistema.upper()} {uf}."
                                         print(f"  [{sistema.upper()} {uf}] {motivo_nl}")
                                         registrar_relatorio_nao_encontrado(
@@ -8845,13 +9218,27 @@ def _executar_esteira_com_gui(
                                     break
 
                                 if repeticao_solicitada:
+                                    cache_paginas_pje.pop(chave_pagina_unificada, None)
+                                    cache_urls_inicio_pagina.pop(chave_pagina_unificada, None)
+                                    _fechar_pagina_cache(pg)
+                                    pg = None
                                     continue
                             finally:
-                                try:
-                                    if pg and not isinstance(pg, str) and not pg.is_closed():
-                                        pg.close()
-                                except Exception:
-                                    pass
+                                mantida_em_cache = (
+                                    not interrompido
+                                    and not teve_erro_real
+                                    and not pular_processo
+                                    and cache_paginas_pje.get(chave_pagina_unificada) is pg
+                                )
+                                if not mantida_em_cache:
+                                    if cache_paginas_pje.get(chave_pagina_unificada) is pg:
+                                        cache_paginas_pje.pop(chave_pagina_unificada, None)
+                                        cache_urls_inicio_pagina.pop(chave_pagina_unificada, None)
+                                    try:
+                                        if pg and not isinstance(pg, str) and not pg.is_closed():
+                                            pg.close()
+                                    except Exception:
+                                        pass
                             break
 
                         # ---------------------------------------------------------
@@ -8878,15 +9265,49 @@ def _executar_esteira_com_gui(
                                 interrompido = True
                                 break
 
-                            # Reaproveita a página do PJe / e-SAJ já aberta para este UF/grau.
+                            if (
+                                str(grau) == "2"
+                                and not encontrou_em_algum_grau
+                                and _cache_sem_2grau_ativo(
+                                    cache_sem_2grau,
+                                    sistema,
+                                    uf,
+                                    num_proc,
+                                    proc,
+                                    forcar_indisponiveis=forcar_indisponiveis,
+                                    modo_inicio=modo_inicio,
+                                )
+                            ):
+                                print(
+                                    f"  [CACHE 2ºG {sistema.upper()} {uf}] 2º Grau já confirmado inexistente há menos de "
+                                    f"{DIAS_CACHE_SEM_2GRAU} dias; pulando 2º Grau de {num_proc}."
+                                )
+                                processo_nao_encontrado_confirmado_portal = True
+                                continue
+
+                            # Reaproveita a página do portal já aberta para este UF/grau.
                             chave_pagina_pje = (sistema, uf, str(grau))
-                            if sistema in ("pje", "esaj"):
+                            pg_era_do_cache = False
+                            if sistema in _SISTEMAS_REUSO_ABA:
                                 pg = cache_paginas_pje.get(chave_pagina_pje)
                                 if pg is not None and (
                                     isinstance(pg, str) or pg.is_closed()
                                 ):
                                     cache_paginas_pje.pop(chave_pagina_pje, None)
+                                    cache_urls_inicio_pagina.pop(chave_pagina_pje, None)
                                     pg = None
+                                if pg is not None:
+                                    if _preparar_aba_reutilizada_portal(
+                                        pg,
+                                        sistema,
+                                        cache_urls_inicio_pagina.get(chave_pagina_pje, ""),
+                                    ):
+                                        pg_era_do_cache = True
+                                    else:
+                                        cache_paginas_pje.pop(chave_pagina_pje, None)
+                                        cache_urls_inicio_pagina.pop(chave_pagina_pje, None)
+                                        _fechar_pagina_cache(pg)
+                                        pg = None
                             else:
                                 pg = None
                             while True:
@@ -8925,8 +9346,9 @@ def _executar_esteira_com_gui(
                                             tribunal_ausente_whom = True
                                         else:
                                             teve_erro_real = True
-                                        if sistema in ("pje", "esaj"):
+                                        if sistema in _SISTEMAS_REUSO_ABA:
                                             cache_paginas_pje.pop(chave_pagina_pje, None)
+                                            cache_urls_inicio_pagina.pop(chave_pagina_pje, None)
                                             _fechar_pagina_cache(pg)
                                         pg = None
                                         break
@@ -8938,8 +9360,9 @@ def _executar_esteira_com_gui(
                                             tentativa=tentativas_falha_processo,
                                         )
                                         if dec == "REPETIR":
-                                            if sistema in ("pje", "esaj"):
+                                            if sistema in _SISTEMAS_REUSO_ABA:
                                                 cache_paginas_pje.pop(chave_pagina_pje, None)
+                                                cache_urls_inicio_pagina.pop(chave_pagina_pje, None)
                                                 pg = None
                                             continue
                                         pular_processo = dec == "PULAR_PROCESSO"
@@ -8953,14 +9376,20 @@ def _executar_esteira_com_gui(
                                         teve_erro_real = True
                                         ctrl_cli["teve_erro"] = True
                                         erros_por_tribunal[f"{sistema.upper()} {uf} {grau}ºG"] += 1
-                                        if sistema in ("pje", "esaj"):
+                                        if sistema in _SISTEMAS_REUSO_ABA:
                                             cache_paginas_pje.pop(chave_pagina_pje, None)
+                                            cache_urls_inicio_pagina.pop(chave_pagina_pje, None)
                                             _fechar_pagina_cache(pg)
                                         pg = None
                                         break
                                     pg = pg_res
-                                    if sistema in ("pje", "esaj"):
+                                    pg_era_do_cache = False
+                                    if sistema in _SISTEMAS_REUSO_ABA:
                                         cache_paginas_pje[chave_pagina_pje] = pg
+                                        try:
+                                            cache_urls_inicio_pagina[chave_pagina_pje] = str(pg.url or "")
+                                        except Exception:
+                                            pass
 
                                 if sistema == "pje":
                                     fechar_modal_certificado_pje(pg, timeout_seg=1.5)
@@ -9240,16 +9669,19 @@ def _executar_esteira_com_gui(
                                     if res_ext.get("erro_detalhe"):
                                         motivo_mg = res_ext["erro_detalhe"]
                                         if (
-                                            motivo_mg == "SESSAO_EXPIRADA"
+                                            (motivo_mg == "SESSAO_EXPIRADA" or pg_era_do_cache)
                                             and tentativas_relogin_sessao < 1
                                         ):
                                             tentativas_relogin_sessao += 1
                                             print(
-                                                f"  [EPROC MG {grau}ºG] Sessão expirada/tela de login; "
+                                                f"  [EPROC MG {grau}ºG] Sessão/aba expirada ({motivo_mg}); "
                                                 "reautenticando automaticamente via Whom..."
                                             )
+                                            cache_paginas_pje.pop(chave_pagina_pje, None)
+                                            cache_urls_inicio_pagina.pop(chave_pagina_pje, None)
                                             _fechar_pagina_cache(pg)
                                             pg = None
+                                            pg_era_do_cache = False
                                             ultima_pg_consulta = None
                                             continue
                                         teve_erro_real = True
@@ -9272,9 +9704,19 @@ def _executar_esteira_com_gui(
                                             "evidencia_print": (ev_mg or {}).get("png", ""),
                                             "tipo_erro": (ev_mg or {}).get("tipo_erro", "05_extracao_ou_pdf"),
                                         })
+                                        cache_paginas_pje.pop(chave_pagina_pje, None)
+                                        cache_urls_inicio_pagina.pop(chave_pagina_pje, None)
+                                        _fechar_pagina_cache(pg)
+                                        pg = None
                                         break
                                     if res_ext.get("sem_processo"):
                                         processo_nao_encontrado_confirmado_portal = True
+                                        if str(grau) == "2":
+                                            if _registrar_cache_sem_2grau(
+                                                cache_sem_2grau, sistema, uf, num_proc, True
+                                            ):
+                                                _salvar_cache_sem_2grau(cache_sem_2grau)
+                                                cache_sem_2grau_sujo = False
                                         try:
                                             _p_dir = os.path.join(PASTA_ERROS_DIAGNOSTICO, "01_nao_encontrado")
                                             os.makedirs(_p_dir, exist_ok=True)
@@ -9288,6 +9730,12 @@ def _executar_esteira_com_gui(
                                             pass
                                         break
                                     encontrou_em_algum_grau = True
+                                    if str(grau) == "2":
+                                        if _registrar_cache_sem_2grau(
+                                            cache_sem_2grau, sistema, uf, num_proc, False
+                                        ):
+                                            _salvar_cache_sem_2grau(cache_sem_2grau)
+                                            cache_sem_2grau_sujo = False
                                     ctrl_cli["cursores_pendentes"].append(
                                         _cursor_pendente_receita(
                                             res_ext, sistema, uf, num_proc, grau
@@ -9358,7 +9806,19 @@ def _executar_esteira_com_gui(
                                             break
                                         if res_ext.get("sem_processo"):
                                             processo_nao_encontrado_confirmado_portal = True
+                                            if str(grau) == "2":
+                                                if _registrar_cache_sem_2grau(
+                                                    cache_sem_2grau, sistema, uf, num_proc, True
+                                                ):
+                                                    _salvar_cache_sem_2grau(cache_sem_2grau)
+                                                    cache_sem_2grau_sujo = False
                                         else:
+                                            if str(grau) == "2":
+                                                if _registrar_cache_sem_2grau(
+                                                    cache_sem_2grau, sistema, uf, num_proc, False
+                                                ):
+                                                    _salvar_cache_sem_2grau(cache_sem_2grau)
+                                                    cache_sem_2grau_sujo = False
                                             if not res_ext.get("erro_detalhe"):
                                                 ctrl_cli["cursores_pendentes"].append(
                                                     _cursor_pendente_receita(
@@ -9410,6 +9870,18 @@ def _executar_esteira_com_gui(
                                             or (str(grau) == "2" and res_ext.get("eproc_zip_falha_extracao"))
                                         )
                                     ):
+                                        if pg_era_do_cache and tentativas_relogin_sessao < 1:
+                                            tentativas_relogin_sessao += 1
+                                            print(
+                                                f"  [EPROC {uf} {grau}ºG] Aba reaproveitada falhou; "
+                                                "reautenticando via Whom..."
+                                            )
+                                            cache_paginas_pje.pop(chave_pagina_pje, None)
+                                            cache_urls_inicio_pagina.pop(chave_pagina_pje, None)
+                                            _fechar_pagina_cache(pg)
+                                            pg = None
+                                            pg_era_do_cache = False
+                                            continue
                                         teve_erro_real = True
                                         ctrl_cli["teve_erro"] = True
                                         erros_por_tribunal[f"EPROC {uf} {grau}ºG"] += 1
@@ -9433,8 +9905,24 @@ def _executar_esteira_com_gui(
                                             "evidencia_print": (ev_eproc or {}).get("png", ""),
                                             "tipo_erro": (ev_eproc or {}).get("tipo_erro", "05_extracao_ou_pdf"),
                                         })
+                                        cache_paginas_pje.pop(chave_pagina_pje, None)
+                                        cache_urls_inicio_pagina.pop(chave_pagina_pje, None)
+                                        _fechar_pagina_cache(pg)
+                                        pg = None
                                         break
                                     elif not forcar_xpath_absoluto:
+                                        if pg_era_do_cache and tentativas_relogin_sessao < 1:
+                                            tentativas_relogin_sessao += 1
+                                            print(
+                                                f"  [{sistema.upper()} {uf} {grau}ºG] Aba reaproveitada não executou receita; "
+                                                "reabrindo via Whom..."
+                                            )
+                                            cache_paginas_pje.pop(chave_pagina_pje, None)
+                                            cache_urls_inicio_pagina.pop(chave_pagina_pje, None)
+                                            _fechar_pagina_cache(pg)
+                                            pg = None
+                                            pg_era_do_cache = False
+                                            continue
                                         _, erro_fb, motivo_fb = pesquisar_sistema_sem_extracao(
                                             pg, sistema, num_proc, uf, grau, empresa
                                         )
@@ -9535,7 +10023,7 @@ def _executar_esteira_com_gui(
                                         }
                                     except Exception:
                                         pass
-                                if sistema not in ("pje", "esaj") and ultima_pg_consulta and ultima_pg_consulta is not pg and not ultima_pg_consulta.is_closed():
+                                if sistema not in _SISTEMAS_REUSO_ABA and ultima_pg_consulta and ultima_pg_consulta is not pg and not ultima_pg_consulta.is_closed():
                                     try:
                                         ultima_pg_consulta.close()
                                     except Exception:
@@ -9749,7 +10237,7 @@ def _executar_esteira_com_gui(
                 if progresso_cb:
                     progresso_cb(idx, total_tarefas, f"[{sistema.upper()} {uf}] {empresa}")
 
-            # Item 3: encerra as páginas do PJe mantidas em cache ao final da execução.
+            # Item 3: encerra as páginas mantidas em cache ao final da execução.
             for pagina_cache in list(cache_paginas_pje.values()):
                 try:
                     if not pagina_cache.is_closed():
@@ -9757,6 +10245,10 @@ def _executar_esteira_com_gui(
                 except Exception:
                     pass
             cache_paginas_pje.clear()
+            cache_urls_inicio_pagina.clear()
+            if cache_sem_2grau_sujo:
+                _salvar_cache_sem_2grau(cache_sem_2grau)
+                cache_sem_2grau_sujo = False
 
         # Garante fechamento/registro de qualquer cliente que tenha restado se houve parada antecipada
         for emp_rest, ctrl_rest in controle_clientes.items():

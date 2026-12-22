@@ -11,6 +11,7 @@ import re
 import time
 import unicodedata
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 
 try:
     import pypdf
@@ -3793,22 +3794,41 @@ def consultar_processo_pje(
             anotar(f"Falha ao abrir/ler painel lateral do ID {id_mov}: {e_painel}.")
 
     movimentacoes_novas = [mov for mov in movimentacoes_novas if mov.get("_pje_nova", True)]
-    quantidade_pertinente = 0
-    for mov in movimentacoes_novas:
-        id_mov = mov.get("id")
-        # Usa o texto completo do PDF (quando houver) para não perder nenhuma
-        # palavra-chave; o resumo do Word continua em conteudo_painel.
-        texto_triagem = (
+    textos_por_idx = {}
+    for idx_m, mov in enumerate(movimentacoes_novas):
+        if mov.get("_pje_ignorado_anexo"):
+            continue
+        textos_por_idx[idx_m] = (
             mov.get("texto_documento")
             or mov.get("conteudo_painel")
             or mov.get("descricao")
             or ""
         )
-        pertinente = (
-            False
-            if mov.get("_pje_ignorado_anexo")
-            else _svc().verificar_palavras_pertinentes(texto_triagem)
+
+    resultados_triagem = {}
+    _ia_pje_obj = getattr(_svc(), "ia_google", None)
+    if len(textos_por_idx) > 1 and _ia_pje_obj is not None and _ia_pje_obj.ia_disponivel():
+        with ThreadPoolExecutor(max_workers=5) as _pool_tri:
+            futs_tri = {
+                idx_m: _pool_tri.submit(_svc().verificar_palavras_pertinentes, txt_t)
+                for idx_m, txt_t in textos_por_idx.items()
+            }
+            for idx_m, fut_t in futs_tri.items():
+                resultados_triagem[idx_m] = bool(fut_t.result())
+    else:
+        for idx_m, txt_t in textos_por_idx.items():
+            resultados_triagem[idx_m] = bool(_svc().verificar_palavras_pertinentes(txt_t))
+
+    quantidade_pertinente = 0
+    for idx_m, mov in enumerate(movimentacoes_novas):
+        id_mov = mov.get("id")
+        texto_triagem = textos_por_idx.get(idx_m) or (
+            mov.get("texto_documento")
+            or mov.get("conteudo_painel")
+            or mov.get("descricao")
+            or ""
         )
+        pertinente = False if mov.get("_pje_ignorado_anexo") else bool(resultados_triagem.get(idx_m, False))
         mov["_pje_pertinente"] = pertinente
         quantidade_pertinente += int(pertinente)
         anotar(
