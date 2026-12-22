@@ -16,6 +16,7 @@ import re
 import sys
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Callable
 
@@ -33,11 +34,11 @@ def _norm_txt(texto: str) -> str:
 
 
 def _parse_data_br(data_str: str):
-    m = re.search(r"(\d{2})/(\d{2})/(\d{4})", str(data_str or ""))
+    m = re.search(r"\b(\d{2}/\d{2}/\d{4})\b", str(data_str or ""))
     if not m:
         return None
     try:
-        return datetime.strptime(m.group(0), "%d/%m/%Y").date()
+        return datetime.strptime(m.group(1), "%d/%m/%Y").date()
     except ValueError:
         return None
 
@@ -201,18 +202,24 @@ def ler_processos_esteira_rj_fl(log_cb: Callable = None) -> list:
 
     for mod in ("RJ", "FL"):
         clientes_snap = None
-        for rodar_todos in (True, False):
-            try:
-                _, snap = svc._carregar_snapshot_diario(hoje_str, mod, None, rodar_todos)
-                if snap and snap.get("clientes"):
-                    clientes_snap = snap["clientes"]
-                    break
-            except Exception:
-                continue
+        data_snap_usada = ""
+        for delta_dias in range(0, 8):
+            dt_ref_str = (datetime.now() - timedelta(days=delta_dias)).strftime("%d/%m/%Y")
+            for rodar_todos in (True, False):
+                try:
+                    _, snap = svc._carregar_snapshot_diario(dt_ref_str, mod, None, rodar_todos)
+                    if snap and snap.get("clientes"):
+                        clientes_snap = snap["clientes"]
+                        data_snap_usada = dt_ref_str
+                        break
+                except Exception:
+                    continue
+            if clientes_snap:
+                break
 
         if clientes_snap:
             if log_cb:
-                log_cb(f"[EXTRATO {mod}] Reutilizando {len(clientes_snap)} cliente(s) do snapshot de hoje.")
+                log_cb(f"[EXTRATO {mod}] Reutilizando {len(clientes_snap)} cliente(s) do snapshot ({data_snap_usada}).")
             for cli in clientes_snap:
                 empresa = str(cli.get("empresa") or "").strip()
                 cnpj = str(cli.get("cnpj") or "").strip()
@@ -252,9 +259,10 @@ def ler_processos_esteira_rj_fl(log_cb: Callable = None) -> list:
             abas = svc.listar_abas_diario(modulo=mod) or [None]
         except Exception:
             abas = [None]
+        caminho_diario_mod = svc._resolver_caminho_diario_modulo(mod)
         for aba in abas:
             try:
-                lista_cli.extend(svc.obter_clientes_do_diario(svc.CAMINHO_DIARIO, aba_forcada=aba))
+                lista_cli.extend(svc.obter_clientes_do_diario(caminho_diario_mod, aba_forcada=aba))
             except Exception:
                 continue
 
@@ -304,24 +312,133 @@ def ler_processos_esteira_rj_fl(log_cb: Callable = None) -> list:
 
 
 def _localizar_word_cliente(cliente: str, cnpj: str, modulo: str) -> str:
-    """Busca o Word mais recente entre a pasta organizada nova e a pasta legada do cliente."""
-    candidatos = []
+    """Busca o Word priorizando a pasta organizada espelhada (rápida) e caindo para a legada."""
     caminho_org = svc._obter_caminho_word_organizado(cliente, modulo)
     if caminho_org and os.path.exists(caminho_org):
-        candidatos.append(caminho_org)
+        return caminho_org
     pasta_cli = svc.localizar_pasta_relatorio_juridico(cliente, cnpj, modulo, permitir_popup=False)
     if pasta_cli:
         arq = svc.localizar_ultimo_relatorio(pasta_cli, ignorar_hoje=False)
         if arq and os.path.exists(arq):
-            candidatos.append(arq)
-    if not candidatos:
+            return arq
+    return ""
+
+
+def _classificar_cabecalho_rj_fl(cabecalho_ctx: str) -> tuple:
+    """Classifica cabeçalho de processo no Word como principal (RJ/Falência) e/ou acessório."""
+    ctx_u = _norm_txt(cabecalho_ctx or "").upper()
+    eh_principal = any(
+        termo_p in ctx_u
+        for termo_p in (
+            "RECUPERACAO JUDICIAL",
+            "FALENCIA",
+            "AUTOFALENCIA",
+            "INSOLVENCIA CIVIL",
+            "INSOLVENCIA",
+            "CONVOLACAO",
+        )
+    )
+    ctx_sem_email_hab = ctx_u.replace("ENVIO DE HABILITACAO", "").replace("PARA HABILITACAO", "")
+    eh_hab_proc = any(
+        t_h in ctx_sem_email_hab
+        for t_h in (
+            "ACAO DE HABILITACAO",
+            "HABILITACAO DE CREDITO",
+            "HABILITACAO RETARDATARIA",
+            "AUTOS DE HABILITACAO",
+            "INCIDENTE DE HABILITACAO",
+        )
+    )
+    eh_acessoria_forte = eh_hab_proc or any(
+        termo_ex in ctx_u
+        for termo_ex in (
+            "ACAO AUTONOMA",
+            "PROCESSO INCIDENTAL",
+            "AGRAVO",
+            "APELACAO",
+            "EMBARGOS",
+            "EXECUCAO",
+            "CUMPRIMENTO DE SENTENCA",
+            "CUMPRIMENTO DE TUTELA",
+            "TUTELA PROVISORIA",
+            "IMPUGNAC",
+            "INCIDENTE",
+            "MANDADO DE SEGURANCA",
+            "CAUTELAR",
+            "MONITORIA",
+            "BUSCA E APREENSAO",
+            "COBRANCA",
+            "DESPEJO",
+            "REINTEGRACAO",
+            "ACAO REAJUSTE",
+            "REVISIONAL",
+        )
+    )
+    eh_acessoria = eh_acessoria_forte or (
+        any(
+            t_sec in ctx_u
+            for t_sec in ("RECURSO", "RELATORIO MENSAL", "RELATORIO MENSAIS", "RELATORIO FALIMENTAR", "DISSOLUCAO", "INDENIZACAO")
+        )
+        and not eh_principal
+    )
+    return eh_principal, eh_acessoria, eh_acessoria_forte
+
+
+def _eh_linha_referencia_cnj(txt_u: str) -> bool:
+    return txt_u.startswith((
+        "PROCESSO DE ORIGEM",
+        "PROCESSO ORIGINARIO",
+        "PROC. PRINCIPAL",
+        "PROCESSO PRINCIPAL",
+        "PROCESSO SUSPENSO",
+        "PROCESSO CONEXO",
+        "MEDIDAS REQUERIDA",
+        "MEDIDA REQUERIDA",
+    )) or any(
+        marc in txt_u
+        for marc in ("PROCESSO DE ORIGEM:", "PROCESSO ORIGINARIO:", "PROC. PRINCIPAL", "PROCESSO ORIGINARIO ")
+    )
+
+
+def _encontrar_primeiro_principal_word(textos_doc: list) -> str:
+    """Encontra o primeiro processo CNJ de RJ/Falência no Word (após PARECER PROCESSUAL)."""
+    if not textos_doc:
         return ""
-    if len(candidatos) == 1:
-        return candidatos[0]
-    try:
-        return max(candidatos, key=lambda p: os.path.getmtime(p))
-    except Exception:
-        return candidatos[0]
+    re_cnj = re.compile(r"\b(\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4})\b")
+    idx_parecer = next(
+        (i_p for i_p, t_p in enumerate(textos_doc) if "PARECER PROCESSUAL" in t_p.upper()),
+        0,
+    )
+    ultimas_antes = []
+    candidato_neutro = ""
+    for idx_p in range(idx_parecer, len(textos_doc)):
+        txt = (textos_doc[idx_p] or "").strip()
+        if not txt:
+            continue
+        if re.match(r"^\s*\d{2}/\d{2}/\d{4}\b", txt):
+            ultimas_antes = []
+            continue
+        txt_u = _norm_txt(txt).upper()
+        if _eh_linha_referencia_cnj(txt_u):
+            ultimas_antes.append(txt)
+            if len(ultimas_antes) > 12:
+                ultimas_antes.pop(0)
+            continue
+        m_cnj = re_cnj.search(txt)
+        if m_cnj:
+            cnj_raw = m_cnj.group(1)
+            dig = re.sub(r"\D", "", cnj_raw)
+            if len(dig) == 20 and not dig.endswith("0000"):
+                ctx = " ".join(ultimas_antes[-12:] + [txt])
+                eh_p, eh_a, eh_a_forte = _classificar_cabecalho_rj_fl(ctx)
+                if eh_p and not eh_a_forte:
+                    return cnj_raw
+                if not candidato_neutro and not eh_a and not eh_a_forte:
+                    candidato_neutro = cnj_raw
+        ultimas_antes.append(txt)
+        if len(ultimas_antes) > 12:
+            ultimas_antes.pop(0)
+    return candidato_neutro
 
 
 def _extrair_movimentacoes_word(
@@ -337,6 +454,7 @@ def _extrair_movimentacoes_word(
         "ultima_data": "",
         "ultimo_id": "",
         "cabecalho_ctx": "",
+        "pos_doc": 999999,
     }
     if paragrafos_cache is not None:
         textos_doc = paragrafos_cache
@@ -353,22 +471,43 @@ def _extrair_movimentacoes_word(
     linhas_proc = []
     ultimas_antes = []
     re_cnj = re.compile(r"\b\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4}\b")
+    re_data_ini = re.compile(r"^\s*\d{2}/\d{2}/\d{4}\b")
+    idx_parecer = next(
+        (i_p for i_p, t_p in enumerate(textos_doc) if "PARECER PROCESSUAL" in t_p.upper()),
+        0,
+    )
 
-    for txt in textos_doc:
+    for idx_p in range(idx_parecer, len(textos_doc)):
+        txt = textos_doc[idx_p]
         if not txt:
             continue
+        eh_data = bool(re_data_ini.match(txt))
+        txt_u = _norm_txt(txt).upper()
         dig_linha = re.sub(r"\D", "", txt)
-        if digitos_proc in dig_linha:
-            capturando = True
-            res["cabecalho_ctx"] = " ".join(ultimas_antes[-4:] + [txt])
-            continue
         if not capturando:
-            ultimas_antes.append(txt)
-            if len(ultimas_antes) > 6:
-                ultimas_antes.pop(0)
+            if digitos_proc in dig_linha and not eh_data and not _eh_linha_referencia_cnj(txt_u):
+                capturando = True
+                res["pos_doc"] = idx_p
+                res["cabecalho_ctx"] = " ".join(ultimas_antes[-12:] + [txt])
+                continue
+            if eh_data:
+                ultimas_antes = []
+            else:
+                ultimas_antes.append(txt)
+                if len(ultimas_antes) > 12:
+                    ultimas_antes.pop(0)
+            continue
+
         if capturando:
-            if re_cnj.search(txt) and digitos_proc not in dig_linha:
-                break
+            if re_cnj.search(txt) and digitos_proc not in dig_linha and not eh_data:
+                if linhas_proc:
+                    break
+                if not _eh_linha_referencia_cnj(txt_u) and txt_u.startswith((
+                    "PROCESSO", "ACAO", "AGRAVO", "APELACAO", "EMBARGOS",
+                    "EXECUCAO", "IMPUGNACAO", "HABILITACAO", "MONITORIA",
+                    "BUSCA", "RECUPERACAO", "FALENCIA", "DOSSIE", "CUMPRIMENTO",
+                )):
+                    break
             if txt.upper().startswith(("PROCESSO:", "AUTOR:", "RÉU:", "REU:", "AÇÃO:", "ACAO:", "COMARCA:", "VARA:")):
                 if linhas_proc:
                     break
@@ -379,9 +518,14 @@ def _extrair_movimentacoes_word(
     if not linhas_proc:
         return res
 
+    hoje_dt = datetime.now().date()
+    re_inicio_data = re.compile(r"^\s*\d{2}/\d{2}/\d{4}\b")
+
     def _eh_linha_sem_mov_ou_meta(txt_ln: str) -> bool:
         low = str(txt_ln or "").strip().lower()
         if not low:
+            return True
+        if not re_inicio_data.match(txt_ln):
             return True
         if (
             ("sem movimenta" in low and "pertinent" in low)
@@ -394,29 +538,31 @@ def _extrair_movimentacoes_word(
         return False
 
     linhas_reais = [ln for ln in linhas_proc if not _eh_linha_sem_mov_ou_meta(ln)]
-    base_ultima = linhas_reais if linhas_reais else linhas_proc
+    if not linhas_reais:
+        return res
 
-    # Escolhe a movimentação de data mais recente (funciona em ordem crescente ou decrescente no Word)
-    melhor_idx = len(base_ultima) - 1
+    # Escolhe a movimentação de data mais recente (nunca futura)
+    melhor_idx = -1
     melhor_dt = None
-    for idx_ln, ln in enumerate(base_ultima):
-        dt_ln = _parse_data_br(ln)
-        if dt_ln is not None and (melhor_dt is None or dt_ln >= melhor_dt):
+    for idx_ln, ln in enumerate(linhas_reais):
+        dt_ln = _parse_data_br(ln.lstrip()[:12])
+        if dt_ln is not None and dt_ln <= hoje_dt and (melhor_dt is None or dt_ln >= melhor_dt):
             melhor_dt = dt_ln
             melhor_idx = idx_ln
 
-    ultima_ln = base_ultima[melhor_idx]
-    res["ultima_mov"] = ultima_ln
-    m_id_top = re.search(r"(?:ID(?:\s*PJE|\s*PROJUDI|\s*EPROC|\s*ESAJ)?\s*[:(]?\s*|Seq\.?\s*)(\d+)", ultima_ln, re.IGNORECASE)
-    if m_id_top:
-        res["ultimo_id"] = m_id_top.group(1)
-    if melhor_dt is not None:
-        res["ultima_data"] = melhor_dt.strftime("%d/%m/%Y")
+    if melhor_idx >= 0:
+        ultima_ln = linhas_reais[melhor_idx]
+        res["ultima_mov"] = ultima_ln
+        m_id_top = re.search(r"(?:ID(?:\s*PJE|\s*PROJUDI|\s*EPROC|\s*ESAJ)?\s*[:(]?\s*|Seq\.?\s*)(\d+)", ultima_ln, re.IGNORECASE)
+        if m_id_top:
+            res["ultimo_id"] = m_id_top.group(1)
+        if melhor_dt is not None:
+            res["ultima_data"] = melhor_dt.strftime("%d/%m/%Y")
 
     recentes_tmp = []
     for ln in linhas_reais:
-        dt_ln = _parse_data_br(ln)
-        if dt_ln is not None and dt_ln >= data_corte:
+        dt_ln = _parse_data_br(ln.lstrip()[:12])
+        if dt_ln is not None and data_corte <= dt_ln <= hoje_dt:
             recentes_tmp.append((dt_ln, {
                 "data": dt_ln.strftime("%d/%m/%Y"),
                 "texto": ln,
@@ -1165,17 +1311,137 @@ def executar_extrato_gestao(
     sucessos = 0
     erros = 0
 
-    for idx, it in enumerate(itens, 1):
-        if stop_event and stop_event.is_set():
-            break
+    # Pré-carrega caminhos e parágrafos dos Words em paralelo (8 workers) para acelerar I/O de rede
+    alvos_prefetch = {}
+    for it_pf in itens:
+        chave_pf = (
+            str(it_pf.get("cliente") or "").strip().upper(),
+            str(it_pf.get("modulo") or "RJ").strip().upper(),
+        )
+        if chave_pf not in alvos_prefetch:
+            alvos_prefetch[chave_pf] = (
+                it_pf.get("cliente") or "",
+                it_pf.get("cnpj") or "",
+                it_pf.get("modulo") or "RJ",
+                str(it_pf.get("caminho_word_ref") or "").strip(),
+            )
 
-        # Para RJ principal: se o processo já foi coletado em RJ e FL, reaproveita direto comparando pelo número!
+    def _worker_prefetch(chave_e_dados):
+        chave_pf, (cli_pf, cnpj_pf, mod_pf, ref_pf) = chave_e_dados
+        cw_pf = ref_pf if (ref_pf and os.path.exists(ref_pf)) else _localizar_word_cliente(cli_pf, cnpj_pf, mod_pf)
+        parags_pf = None
+        if cw_pf and os.path.exists(cw_pf):
+            try:
+                _d = Document(cw_pf)
+                parags_pf = [(p.text or "").strip() for p in _d.paragraphs]
+            except Exception:
+                parags_pf = []
+        return chave_pf, cw_pf, parags_pf
+
+    if alvos_prefetch and not (stop_event and stop_event.is_set()):
+        _log(f"[EXTRATO GESTÃO] Lendo {len(alvos_prefetch)} Word(s) em paralelo...")
+        with ThreadPoolExecutor(max_workers=8) as _pool:
+            for chave_pf, cw_pf, parags_pf in _pool.map(_worker_prefetch, alvos_prefetch.items()):
+                cache_word_cliente[chave_pf] = cw_pf
+                if cw_pf and parags_pf is not None and cw_pf not in cache_doc_paragrafos:
+                    cache_doc_paragrafos[cw_pf] = parags_pf
+
+    def _preparar_word_item(it_prep: dict) -> tuple:
+        c_word = str(it_prep.get("caminho_word_ref") or "").strip()
+        if not c_word or not os.path.exists(c_word):
+            chave_w = (str(it_prep.get("cliente") or "").strip().upper(), str(it_prep.get("modulo") or "RJ").strip().upper())
+            if chave_w not in cache_word_cliente:
+                cache_word_cliente[chave_w] = _localizar_word_cliente(it_prep["cliente"], it_prep["cnpj"], it_prep["modulo"])
+            c_word = cache_word_cliente[chave_w]
+        if c_word and c_word not in cache_doc_paragrafos:
+            try:
+                _doc_tmp = Document(c_word)
+                cache_doc_paragrafos[c_word] = [(p.text or "").strip() for p in _doc_tmp.paragraphs]
+            except Exception:
+                cache_doc_paragrafos[c_word] = []
+        corte_it = data_corte_rj_fl if it_prep.get("grupo_aba") == "RJ e FL" else data_corte
+        w_info = _extrair_movimentacoes_word(
+            c_word,
+            it_prep["digitos"],
+            corte_it,
+            paragrafos_cache=cache_doc_paragrafos.get(c_word),
+        ) if c_word else {
+            "movs_recentes": [], "ultima_mov": "", "ultima_data": "", "ultimo_id": "", "cabecalho_ctx": "", "pos_doc": 999999
+        }
+        return c_word, w_info
+
+    # Pré-lê os itens de 'RJ e FL' e ordena pela posição REAL dentro do Word (não pela ordem do snapshot!)
+    itens_rj_fl_prep = []
+    itens_pr_prep = []
+    clientes_rj_fl_ref = {}
+    dig_p1_por_cli = {}
+    for it_raw in itens:
+        if it_raw.get("grupo_aba") == "RJ e FL":
+            c_w, w_i = _preparar_word_item(it_raw)
+            itens_rj_fl_prep.append((it_raw, c_w, w_i))
+            chave_cli_ref = (
+                str(it_raw.get("modulo") or "RJ").strip().upper(),
+                str(it_raw.get("cliente") or "").strip().upper(),
+            )
+            if chave_cli_ref not in clientes_rj_fl_ref:
+                clientes_rj_fl_ref[chave_cli_ref] = (it_raw, c_w)
+                parag_c = cache_doc_paragrafos.get(c_w) if c_w else None
+                dig_p1_por_cli[chave_cli_ref] = re.sub(r"\D", "", _encontrar_primeiro_principal_word(parag_c))
+        else:
+            itens_pr_prep.append(it_raw)
+
+    def _prioridade_rj_fl(tup):
+        it_p, _, w_p = tup
+        eh_p, eh_a, eh_af = _classificar_cabecalho_rj_fl((w_p or {}).get("cabecalho_ctx") or "")
+        prio_tipo = 0 if (eh_p and not eh_af and not eh_a) else (1 if (eh_p and not eh_af) else (2 if not eh_a else 3))
+        return (
+            str(it_p.get("modulo") or "RJ").strip().upper(),
+            str(it_p.get("cliente") or "").strip().upper(),
+            prio_tipo,
+            int((w_p or {}).get("pos_doc") or 999999),
+            1 if str(it_p.get("digitos") or "").endswith("0000") else 0,
+        )
+
+    itens_rj_fl_prep.sort(key=_prioridade_rj_fl)
+
+    def _sanitizar_linhas_robo(linhas_raw: list, data_exec_str: str) -> list:
+        out = []
+        for lr in (linhas_raw or []):
+            if not isinstance(lr, dict):
+                continue
+            dt_lr = _parse_data_br(lr.get("data"))
+            dt_ok = lr.get("data") or ""
+            if dt_lr is None or dt_lr > hoje:
+                dt_ok = data_exec_str or hoje.strftime("%d/%m/%Y")
+            out.append({"data": dt_ok, "texto": str(lr.get("texto") or "").strip()})
+        return out
+
+    def _resolver_movs_rj_fl(it_r: dict, w_r: dict) -> list:
+        mod_it = str(it_r.get("modulo") or "RJ").strip().upper()
+        chave_g = f"{mod_it}|{it_r['digitos']}"
+        reg_g = gravacoes_robo.get(chave_g) or {}
+        linhas_robo = _sanitizar_linhas_robo(reg_g.get("linhas") or [], reg_g.get("data_execucao") or "")
+        if linhas_robo:
+            return linhas_robo
+        if w_r.get("movs_recentes"):
+            return w_r["movs_recentes"]
+        if (mod_it, str(it_r.get("cliente") or "").strip().upper()) in clientes_alt_recentes and w_r.get("ultima_mov"):
+            return [{
+                "data": w_r.get("ultima_data") or hoje.strftime("%d/%m/%Y"),
+                "texto": w_r["ultima_mov"],
+            }]
+        return []
+
+    def _processar_item_extrato(it: dict, caminho_word: str, word_info: dict, orig_custom: str = ""):
+        nonlocal sucessos, erros
+        if stop_event and stop_event.is_set():
+            return
         if it.get("grupo_aba") == "RJ principal" and it["digitos"] in mapa_coleta_rj_fl:
             reg_base = mapa_coleta_rj_fl[it["digitos"]]
             movs_3d = []
             for m_b in (reg_base.get("movs_recentes") or []):
                 dt_mb = _parse_data_br(m_b.get("data"))
-                if dt_mb is not None and dt_mb >= data_corte:
+                if dt_mb is not None and data_corte <= dt_mb <= hoje:
                     movs_3d.append(m_b)
             reg = dict(it)
             reg.update({
@@ -1186,71 +1452,42 @@ def executar_extrato_gestao(
                 "erro": reg_base.get("erro") or "",
             })
             registros.append(reg)
-            if it.get("grupo_aba") == "RJ e FL" and it.get("digitos"):
-                mapa_coleta_rj_fl[it["digitos"]] = reg
             sucessos += 1
-            continue
-        caminho_word = str(it.get("caminho_word_ref") or "").strip()
-        if not caminho_word or not os.path.exists(caminho_word):
-            chave_w = (str(it.get("cliente") or "").strip().upper(), str(it.get("modulo") or "RJ").strip().upper())
-            if chave_w not in cache_word_cliente:
-                cache_word_cliente[chave_w] = _localizar_word_cliente(it["cliente"], it["cnpj"], it["modulo"])
-            caminho_word = cache_word_cliente[chave_w]
-        if caminho_word and caminho_word not in cache_doc_paragrafos:
-            try:
-                _doc_tmp = Document(caminho_word)
-                cache_doc_paragrafos[caminho_word] = [(p.text or "").strip() for p in _doc_tmp.paragraphs]
-            except Exception:
-                cache_doc_paragrafos[caminho_word] = []
-        corte_item = data_corte_rj_fl if it.get("grupo_aba") == "RJ e FL" else data_corte
-        word_info = _extrair_movimentacoes_word(
-            caminho_word,
-            it["digitos"],
-            corte_item,
-            paragrafos_cache=cache_doc_paragrafos.get(caminho_word),
-        ) if caminho_word else {
-            "movs_recentes": [], "ultima_mov": "", "ultima_data": "", "ultimo_id": "", "cabecalho_ctx": ""
-        }
+            return
+
+        # Guarda sempre o dado lido do Word (inclusive secundários) para que 'RJ principal' possa reaproveitar
+        if it.get("grupo_aba") == "RJ e FL" and it.get("digitos") and (word_info.get("ultima_mov") or word_info.get("movs_recentes")):
+            mapa_coleta_rj_fl.setdefault(it["digitos"], {
+                "movs_recentes": list(word_info.get("movs_recentes") or []),
+                "ultima_mov": word_info.get("ultima_mov") or "",
+                "ultima_data": word_info.get("ultima_data") or "",
+                "erro": "",
+            })
 
         if it.get("grupo_aba") == "RJ e FL":
-            ctx_norm = _norm_txt(word_info.get("cabecalho_ctx") or "")
-            eh_principal = ("RECUPERACAO JUDICIAL" in ctx_norm) or ("FALENCIA" in ctx_norm)
-            eh_acessoria = any(
-                termo_ex in ctx_norm
-                for termo_ex in (
-                    "ACAO AUTONOMA", "RECURSO", "AGRAVO", "APELACAO",
-                    "EMBARGOS", "EXECUCAO", "CUMPRIMENTO DE SENTENCA",
-                    "HABILITACAO", "IMPUGNACAO", "INCIDENTE",
-                    "MANDADO DE SEGURANCA", "CAUTELAR",
-                    "MONITORIA", "BUSCA E APREENSAO", "COBRANCA",
-                    "DESPEJO", "REINTEGRACAO",
-                )
+            eh_principal, eh_acessoria, eh_acessoria_forte = _classificar_cabecalho_rj_fl(
+                word_info.get("cabecalho_ctx") or ""
             )
             chave_cli_mod = (
                 str(it.get("modulo") or "RJ").strip().upper(),
                 str(it.get("cliente") or "").strip().upper(),
             )
+            # Recursos/agravos (.0000) nunca são o processo principal de RJ/FL
+            if str(it.get("digitos") or "").endswith("0000"):
+                return
+            if eh_acessoria_forte:
+                return
             if eh_acessoria and not eh_principal:
-                continue
-            if chave_cli_mod in clientes_com_principal_visto and not eh_principal:
-                continue
+                return
+            dig_p1_cli = dig_p1_por_cli.get(chave_cli_mod) or ""
+            if (not orig_custom) and len(dig_p1_cli) == 20 and str(it.get("digitos") or "") != dig_p1_cli and not eh_principal:
+                return
+            if chave_cli_mod in clientes_com_principal_visto:
+                return
             clientes_com_principal_visto.add(chave_cli_mod)
 
         if it.get("grupo_aba") == "RJ e FL":
-            mod_it = str(it.get("modulo") or "RJ").strip().upper()
-            chave_g = f"{mod_it}|{it['digitos']}"
-            linhas_robo = list((gravacoes_robo.get(chave_g) or {}).get("linhas") or [])
-            if linhas_robo:
-                movs_para_aba = linhas_robo
-            elif word_info["movs_recentes"]:
-                movs_para_aba = word_info["movs_recentes"]
-            elif (mod_it, str(it.get("cliente") or "").strip().upper()) in clientes_alt_recentes and word_info["ultima_mov"]:
-                movs_para_aba = [{
-                    "data": word_info["ultima_data"] or datetime.now().strftime("%d/%m/%Y"),
-                    "texto": word_info["ultima_mov"],
-                }]
-            else:
-                movs_para_aba = []
+            movs_para_aba = _resolver_movs_rj_fl(it, word_info)
         else:
             movs_para_aba = word_info["movs_recentes"]
 
@@ -1261,22 +1498,79 @@ def executar_extrato_gestao(
 
         usar_word = (fonte_modo == "word") or (fonte_modo == "auto" and word_recente)
         if usar_word:
+            sem_word_msg = (
+                "Word não localizado na rede (necessário consultar no Portal ou mapear pasta)"
+                if (not caminho_word or not os.path.exists(caminho_word))
+                else ""
+            )
+            orig_lbl = orig_custom or ("Sem Word" if sem_word_msg else ("Word (Recente)" if word_recente else "Word"))
             reg = dict(it)
             reg.update({
                 "movs_recentes": movs_para_aba,
                 "ultima_mov": word_info["ultima_mov"],
                 "ultima_data": word_info["ultima_data"],
-                "origem": "Word (Recente)" if word_recente else "Word",
-                "erro": "",
+                "origem": orig_lbl,
+                "erro": sem_word_msg,
             })
             registros.append(reg)
             if it.get("grupo_aba") == "RJ e FL" and it.get("digitos"):
                 mapa_coleta_rj_fl[it["digitos"]] = reg
-            sucessos += 1
+            if sem_word_msg:
+                erros += 1
+            else:
+                sucessos += 1
         else:
             it_portal = dict(it)
             it_portal["word_info"] = word_info
             fila_portal.append(it_portal)
+
+    # 1) Processa os itens de 'RJ e FL' vindos do snapshot
+    for it, c_w_pre, w_i_pre in itens_rj_fl_prep:
+        if stop_event and stop_event.is_set():
+            break
+        _processar_item_extrato(it, c_w_pre, w_i_pre)
+
+    # 2) Fallback do 1º processo do Word (RJ / Falência) para clientes da esteira RJ/FL cujo snapshot só tinha acessórios
+    for chave_cli_ref, (it_ref, c_w_ref) in clientes_rj_fl_ref.items():
+        if stop_event and stop_event.is_set():
+            break
+        if chave_cli_ref in clientes_com_principal_visto:
+            continue
+        parag_cli = cache_doc_paragrafos.get(c_w_ref) if c_w_ref else None
+        cnj_p1 = _encontrar_primeiro_principal_word(parag_cli)
+        dig_p1 = re.sub(r"\D", "", cnj_p1)
+        if len(dig_p1) != 20:
+            continue
+        w_p1 = _extrair_movimentacoes_word(c_w_ref, dig_p1, data_corte_rj_fl, paragrafos_cache=parag_cli)
+        uf_p1 = _extrair_uf_cnj(cnj_p1) or it_ref.get("uf") or ""
+        sist_p1 = svc.MAPA_SISTEMA_POR_UF.get(uf_p1, it_ref.get("sistema") or "pje").lower()
+        it_p1 = {
+            "numero_processo": cnj_p1,
+            "digitos": dig_p1,
+            "cliente": it_ref.get("cliente") or "",
+            "cnpj": it_ref.get("cnpj") or "",
+            "modulo": it_ref.get("modulo") or "RJ",
+            "uf": uf_p1,
+            "sistema": sist_p1,
+            "fase": "ATIVO",
+            "eh_arquivado": False,
+            "comarca": it_ref.get("comarca") or "",
+            "responsavel": it_ref.get("responsavel") or "",
+            "aba": it_ref.get("aba") or f"Esteira {it_ref.get('modulo') or 'RJ'}",
+            "grupo_aba": "RJ e FL",
+            "caminho_word_ref": c_w_ref,
+        }
+        _processar_item_extrato(it_p1, c_w_ref, w_p1, orig_custom="Word (1º RJ/FL)")
+
+    # 3) Processa 'RJ principal' (reaproveitando mapa_coleta_rj_fl já completo)
+    for it_pr in itens_pr_prep:
+        if stop_event and stop_event.is_set():
+            break
+        if it_pr["digitos"] in mapa_coleta_rj_fl:
+            _processar_item_extrato(it_pr, "", {"movs_recentes": [], "ultima_mov": "", "ultima_data": "", "cabecalho_ctx": ""})
+        else:
+            c_w_pr, w_i_pr = _preparar_word_item(it_pr)
+            _processar_item_extrato(it_pr, c_w_pr, w_i_pr)
 
     _log(
         f"[EXTRATO GESTÃO] Leitura inicial: {len(registros)} via Word | "
