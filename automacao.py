@@ -5078,6 +5078,29 @@ def tentar_consulta_por_receita(
     return True
 
 
+def _sanitizar_data_mov_nao_futura(data_str: str, fallback_hoje: str = "", contexto: str = "") -> str:
+    """Garante que a data de movimentação gravada nunca seja posterior à data de hoje."""
+    hoje_dt = datetime.now().date()
+    hoje_ok = str(fallback_hoje or "").strip() or hoje_dt.strftime("%d/%m/%Y")
+    dt_raw = str(data_str or "").strip()
+    if not dt_raw:
+        return hoje_ok
+    dt_val = parse_data_movimentacao(dt_raw)
+    if dt_val is None:
+        return hoje_ok
+    if dt_val <= hoje_dt:
+        return dt_val.strftime("%d/%m/%Y")
+    if contexto and ia_google is not None and ia_google.ia_disponivel():
+        try:
+            cand_ia = ia_google.corrigir_data_futura_ia(dt_raw, contexto, hoje_dt.strftime("%d/%m/%Y"))
+            dt_ia = parse_data_movimentacao(cand_ia)
+            if dt_ia is not None and dt_ia <= hoje_dt:
+                return dt_ia.strftime("%d/%m/%Y")
+        except Exception:
+            pass
+    return hoje_ok
+
+
 def _montar_linhas_word_receita(resultado_extracao: dict, proc: dict, grau: str, data_hoje: str) -> tuple:
     if not resultado_extracao or resultado_extracao.get("sem_processo"):
         return [], 0
@@ -5123,11 +5146,14 @@ def _montar_linhas_word_receita(resultado_extracao: dict, proc: dict, grau: str,
             and not movimentacao_no_corte(data_bruta_pdf, ultima_data_word)
         ):
             continue
-        dt_mov = data_bruta_pdf or data_hoje
+        paginas_resumo = item_pdf.get("paginas_resumo") or []
+        ctx_dt_pdf = (item_pdf.get("texto_resumo") or "").strip() or (
+            str((paginas_resumo[0] or {}).get("resumo") or "").strip() if paginas_resumo else ""
+        )
+        dt_mov = _sanitizar_data_mov_nao_futura(data_bruta_pdf, data_hoje, ctx_dt_pdf)
         id_item_mov = item_pdf.get("id_mov") or id_cap
         ref_item = f"ID({id_item_mov})" if id_item_mov else (item_pdf.get("ref_doc") or ref_str)
         origem = f"{sistema_txt} " if sistema_txt else ""
-        paginas_resumo = item_pdf.get("paginas_resumo") or []
 
         if paginas_resumo:
             for pg_info in paginas_resumo:
@@ -6371,7 +6397,7 @@ def _registrar_gravacoes_extrato(
             ):
                 continue
             m_dt = re.match(r"^\s*(\d{2}/\d{2}/\d{4})\b", ln_txt)
-            dt_str = m_dt.group(1) if m_dt else datetime.now().strftime("%d/%m/%Y")
+            dt_str = _sanitizar_data_mov_nao_futura(m_dt.group(1) if m_dt else "", datetime.now().strftime("%d/%m/%Y"), ln_txt)
             novos_por_proc.setdefault(dig, []).append({"data": dt_str, "texto": ln_txt})
 
     if not novos_por_proc:
