@@ -1066,6 +1066,8 @@ def extrair_processos_do_relatorio(caminho_docx: str, modulo: str = "RJ") -> lis
         tipo_detectado = None
         if "RECUPERACAOJUDICIAL" in texto_norm:
             tipo_detectado = "RECUPERAÇÃO JUDICIAL"
+        elif any(t_fl in texto_norm for t_fl in ("CONVOLACAOEMFALENCIA", "ACAODEFALENCIA", "AUTOFALENCIA", "FALENCIA", "INSOLVENCIACIVIL")):
+            tipo_detectado = "FALÊNCIA"
         elif "ACAOAUTONOMA" in texto_norm:
             tipo_detectado = "AÇÃO AUTÔNOMA"
         elif "RECURSO" in texto_upper or "AGRAVO DE INSTRUMENTO" in texto_upper:
@@ -1076,6 +1078,17 @@ def extrair_processos_do_relatorio(caminho_docx: str, modulo: str = "RJ") -> lis
             texto,
             re.IGNORECASE,
         )
+        if not match_proc and tipo_detectado in ("RECUPERAÇÃO JUDICIAL", "FALÊNCIA") and texto_norm.startswith((
+            "RECUPERACAOJUDICIAL", "CONVOLACAOEMFALENCIA", "ACAODEFALENCIA",
+            "FALENCIA", "AUTOFALENCIA", "INSOLVENCIACIVIL", "PARECERPROCESSUAL",
+        )) and not any(
+            ref_t in texto_norm for ref_t in ("ORIGEM", "ORIGINARIO", "PRINCIP", "SUSPENS", "EMRAZAO")
+        ):
+            match_proc = re.search(
+                r"(?:PROCESSO\s*(?:N[º°o]?\.?|NUMERO)?\s*:?\s*|[-–]\s*)(\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4})\b",
+                texto,
+                re.IGNORECASE,
+            )
         num_candidato = None
         if match_proc:
             raw_num = match_proc.group(1).strip()
@@ -1098,6 +1111,8 @@ def extrair_processos_do_relatorio(caminho_docx: str, modulo: str = "RJ") -> lis
             continue
 
         if num_candidato:
+            if processo_atual and processo_atual.get("processo") == num_candidato and not processo_atual.get("_linhas_mov_word"):
+                continue
             if processo_atual:
                 _consolidar_referencias_processo_word(processo_atual)
                 processos_encontrados.append(processo_atual)

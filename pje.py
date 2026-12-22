@@ -3806,10 +3806,10 @@ def consultar_processo_pje(
         )
         pertinente = (
             False
-            if item.get("_pje_ignorado_anexo")
+            if mov.get("_pje_ignorado_anexo")
             else _svc().verificar_palavras_pertinentes(texto_triagem)
         )
-        item["_pje_pertinente"] = pertinente
+        mov["_pje_pertinente"] = pertinente
         quantidade_pertinente += int(pertinente)
         anotar(
             f"Triagem de atualização para ID={id_mov or '(sem ID)'}: "
