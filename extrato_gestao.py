@@ -541,11 +541,43 @@ def _extrair_movimentacoes_word(
     if not linhas_reais:
         return res
 
-    # Escolhe a movimentação de data mais recente (nunca futura)
+    re_id_ln = re.compile(r"(?:ID(?:\s*PJE|\s*PROJUDI|\s*EPROC|\s*ESAJ)?\s*[:.(]?\s*|Seq\.?\s*|mov\.?\s*)(\d+)", re.IGNORECASE)
+    meta_reais = []
+    for ln in linhas_reais:
+        dt_ln = _parse_data_br(ln.lstrip()[:12])
+        m_id_ln = re_id_ln.search(ln)
+        id_num_ln = int(m_id_ln.group(1)) if m_id_ln else None
+        meta_reais.append((dt_ln, id_num_ln))
+
+    # Detecta datas fora de ordem cronológica/ID (ex.: erro de digitação 22/12/2026 com ID antigo acima de 02/12/2026)
+    ignorados_idx = set()
+    dts_ok_bloco = [dt for dt, _ in meta_reais if dt is not None and dt <= hoje_dt]
+    if len(dts_ok_bloco) >= 3 and dts_ok_bloco[-1] >= dts_ok_bloco[0]:
+        for idx_k, (dt_k, id_k) in enumerate(meta_reais):
+            if dt_k is None or dt_k > hoje_dt:
+                continue
+            post_menores = 0
+            contradix_id = False
+            for idx_j in range(idx_k + 1, len(meta_reais)):
+                dt_j, id_j = meta_reais[idx_j]
+                if dt_j is None or dt_j > hoje_dt or dt_j >= dt_k:
+                    continue
+                post_menores += 1
+                if id_k is not None and id_j is not None and id_j > id_k:
+                    contradix_id = True
+                    break
+            if contradix_id or post_menores >= 2:
+                ignorados_idx.add(idx_k)
+        if len(ignorados_idx) == len(linhas_reais):
+            ignorados_idx.clear()
+
+    # Escolhe a movimentação de data mais recente (nunca futura e coerente cronologicamente)
     melhor_idx = -1
     melhor_dt = None
     for idx_ln, ln in enumerate(linhas_reais):
-        dt_ln = _parse_data_br(ln.lstrip()[:12])
+        if idx_ln in ignorados_idx:
+            continue
+        dt_ln = meta_reais[idx_ln][0]
         if dt_ln is not None and dt_ln <= hoje_dt and (melhor_dt is None or dt_ln >= melhor_dt):
             melhor_dt = dt_ln
             melhor_idx = idx_ln
@@ -553,15 +585,17 @@ def _extrair_movimentacoes_word(
     if melhor_idx >= 0:
         ultima_ln = linhas_reais[melhor_idx]
         res["ultima_mov"] = ultima_ln
-        m_id_top = re.search(r"(?:ID(?:\s*PJE|\s*PROJUDI|\s*EPROC|\s*ESAJ)?\s*[:(]?\s*|Seq\.?\s*)(\d+)", ultima_ln, re.IGNORECASE)
+        m_id_top = re_id_ln.search(ultima_ln)
         if m_id_top:
             res["ultimo_id"] = m_id_top.group(1)
         if melhor_dt is not None:
             res["ultima_data"] = melhor_dt.strftime("%d/%m/%Y")
 
     recentes_tmp = []
-    for ln in linhas_reais:
-        dt_ln = _parse_data_br(ln.lstrip()[:12])
+    for idx_ln, ln in enumerate(linhas_reais):
+        if idx_ln in ignorados_idx:
+            continue
+        dt_ln = meta_reais[idx_ln][0]
         if dt_ln is not None and data_corte <= dt_ln <= hoje_dt:
             recentes_tmp.append((dt_ln, {
                 "data": dt_ln.strftime("%d/%m/%Y"),

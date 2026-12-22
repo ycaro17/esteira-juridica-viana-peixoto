@@ -861,29 +861,12 @@ def _escolher_data_mais_recente(data_atual: str | None, data_nova: str | None) -
     return data_atual
 
 
-def _atualizar_referencias_processo_word(processo: dict, texto: str) -> None:
-    texto = str(texto or "").strip()
-    texto_upper = texto.upper()
-    m_data = re.match(r"^(\d{2}/\d{2}/\d{4})", texto)
-    if not m_data:
-        return
-
-    data_mov = m_data.group(1)
-    m_id = re.search(r"(?:ID|mov)[\.\s:\(]*(\d+)", texto, re.IGNORECASE)
-    m_fls = re.search(
-        r"(?:fls?|folhas?)\.?\s*:?\s*(?:[\d\.]+\s*[-–aà]\s*(?!\d+[º°]))?(\d+(?:\.\d{3})*)(?![º°])",
-        texto,
-        re.IGNORECASE,
-    )
-    id_mov = m_id.group(1) if m_id else None
-    fls_mov = m_fls.group(1).replace(".", "") if m_fls else None
-    grau_ref = (
-        "1"
-        if "1º GRAU" in texto_upper or "1° GRAU" in texto_upper
-        else "2"
-        if "2º GRAU" in texto_upper or "2° GRAU" in texto_upper
-        else ""
-    )
+def _aplicar_linha_ref_processo_word(processo: dict, reg: dict) -> None:
+    data_mov = reg["data"]
+    id_mov = reg["id"]
+    fls_mov = reg["fls"]
+    grau_ref = reg["grau"]
+    sistema_ref = reg["sistema"]
 
     processo["ultima_data"] = _escolher_data_mais_recente(processo.get("ultima_data"), data_mov)
     if not grau_ref:
@@ -911,12 +894,7 @@ def _atualizar_referencias_processo_word(processo: dict, texto: str) -> None:
             processo.get("ultima_data_2g"), data_mov
         )
 
-    sistema_ref_match = re.search(
-        r"(?:^|;)\s*(PJE|EPROC|PROJUDI|E[\s-]?SAJ)\s+(?:ID|FLS?\.?)",
-        texto_upper,
-    )
-    if sistema_ref_match and grau_ref:
-        sistema_ref = sistema_ref_match.group(1).replace("-", "").replace(" ", "")
+    if sistema_ref and grau_ref:
         referencias = processo.setdefault("referencias_sistemas", {})
         referencia_grau = referencias.setdefault(sistema_ref, {}).setdefault(grau_ref, {})
         referencia_grau["data"] = _escolher_data_mais_recente(
@@ -926,6 +904,101 @@ def _atualizar_referencias_processo_word(processo: dict, texto: str) -> None:
             referencia_grau["id"] = id_mov
         if fls_mov:
             referencia_grau["fls"] = fls_mov
+
+
+def _consolidar_referencias_processo_word(processo: dict) -> None:
+    """Ignora datas digitadas fora de ordem cronológica/ID no histórico do Word."""
+    regs = processo.pop("_linhas_mov_word", None) or []
+    if len(regs) < 3:
+        return
+    dts = [parse_data_movimentacao(r["data"]) for r in regs]
+    validos_dt = [d for d in dts if d is not None]
+    if len(validos_dt) < 3 or validos_dt[-1] < validos_dt[0]:
+        return
+
+    ignorados = set()
+    for idx_k, reg_k in enumerate(regs):
+        dt_k = dts[idx_k]
+        if dt_k is None:
+            continue
+        id_k = int(reg_k["id"]) if (reg_k.get("id") and str(reg_k["id"]).isdigit()) else None
+        posteriores_menores = 0
+        contradix_id = False
+        for idx_j in range(idx_k + 1, len(regs)):
+            dt_j = dts[idx_j]
+            if dt_j is None or dt_j >= dt_k:
+                continue
+            posteriores_menores += 1
+            reg_j = regs[idx_j]
+            id_j = int(reg_j["id"]) if (reg_j.get("id") and str(reg_j["id"]).isdigit()) else None
+            if (
+                id_k is not None
+                and id_j is not None
+                and id_j > id_k
+                and (reg_k.get("grau") or "") == (reg_j.get("grau") or "")
+            ):
+                contradix_id = True
+                break
+        if contradix_id or posteriores_menores >= 2:
+            ignorados.add(idx_k)
+
+    if not ignorados or len(ignorados) == len(regs):
+        return
+
+    for k_clr in (
+        "ultima_data", "ultima_data_1g", "ultima_data_2g", "ultima_data_geral",
+        "ultimo_id", "ultimo_id_1g", "ultimo_id_2g",
+        "ultima_fls", "ultima_fls_1g", "ultima_fls_2g",
+    ):
+        processo[k_clr] = None
+    processo["referencias_sistemas"] = {}
+    for idx_r, reg_r in enumerate(regs):
+        if idx_r not in ignorados:
+            _aplicar_linha_ref_processo_word(processo, reg_r)
+
+
+def _atualizar_referencias_processo_word(processo: dict, texto: str) -> None:
+    texto = str(texto or "").strip()
+    texto_upper = texto.upper()
+    m_data = re.match(r"^(\d{2}/\d{2}/\d{4})", texto)
+    if not m_data:
+        return
+
+    data_mov = m_data.group(1)
+    m_id = re.search(r"(?:ID|mov)[\.\s:\(]*(\d+)", texto, re.IGNORECASE)
+    m_fls = re.search(
+        r"(?:fls?|folhas?)\.?\s*:?\s*(?:[\d\.]+\s*[-–aà]\s*(?!\d+[º°]))?(\d+(?:\.\d{3})*)(?![º°])",
+        texto,
+        re.IGNORECASE,
+    )
+    id_mov = m_id.group(1) if m_id else None
+    fls_mov = m_fls.group(1).replace(".", "") if m_fls else None
+    grau_ref = (
+        "1"
+        if "1º GRAU" in texto_upper or "1° GRAU" in texto_upper
+        else "2"
+        if "2º GRAU" in texto_upper or "2° GRAU" in texto_upper
+        else ""
+    )
+
+    sistema_ref_match = re.search(
+        r"(?:^|;)\s*(PJE|EPROC|PROJUDI|E[\s-]?SAJ)\s+(?:ID|FLS?\.?)",
+        texto_upper,
+    )
+    sistema_ref = (
+        sistema_ref_match.group(1).replace("-", "").replace(" ", "")
+        if sistema_ref_match
+        else ""
+    )
+    reg = {
+        "data": data_mov,
+        "id": id_mov,
+        "fls": fls_mov,
+        "grau": grau_ref,
+        "sistema": sistema_ref,
+    }
+    processo.setdefault("_linhas_mov_word", []).append(reg)
+    _aplicar_linha_ref_processo_word(processo, reg)
 
 
 def extrair_processos_do_relatorio(caminho_docx: str, modulo: str = "RJ") -> list:
@@ -1018,6 +1091,7 @@ def extrair_processos_do_relatorio(caminho_docx: str, modulo: str = "RJ") -> lis
             ultimo_tipo_cabecalho = tipo_detectado
             if esta_tachado:
                 if processo_atual:
+                    _consolidar_referencias_processo_word(processo_atual)
                     processos_encontrados.append(processo_atual)
                     processo_atual = None
                 ignorar_bloco_atual = True
@@ -1025,6 +1099,7 @@ def extrair_processos_do_relatorio(caminho_docx: str, modulo: str = "RJ") -> lis
 
         if num_candidato:
             if processo_atual:
+                _consolidar_referencias_processo_word(processo_atual)
                 processos_encontrados.append(processo_atual)
                 processo_atual = None
 
@@ -1063,6 +1138,7 @@ def extrair_processos_do_relatorio(caminho_docx: str, modulo: str = "RJ") -> lis
             continue
 
     if processo_atual:
+        _consolidar_referencias_processo_word(processo_atual)
         processos_encontrados.append(processo_atual)
 
     return processos_encontrados

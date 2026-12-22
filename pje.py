@@ -906,7 +906,12 @@ def _movimentacoes_ate_id_salvo(
 
         if indice_id_salvo is not None:
             eh_nova = indice < indice_id_salvo
-            if eh_nova and data_corte and data_movimentacao and data_movimentacao < data_corte:
+            id_num_mov = int(id_movimentacao) if id_movimentacao.isdigit() else None
+            id_num_salvo = int(id_salvo) if id_salvo.isdigit() else None
+            id_estritamente_maior = (
+                id_num_mov is not None and id_num_salvo is not None and id_num_mov > id_num_salvo
+            )
+            if eh_nova and data_corte and data_movimentacao and data_movimentacao < data_corte and not id_estritamente_maior:
                 eh_nova = False
         elif data_corte:
             eh_nova = bool(data_movimentacao and data_movimentacao >= data_corte)
@@ -3237,7 +3242,18 @@ def consultar_processo_pje(
         return retorno
 
     dt_topo_timeline = _data_pje_para_comparacao(movimentacoes[0].get("data")) if movimentacoes else None
-    if data_corte_word and dt_topo_timeline and dt_topo_timeline < data_corte_word:
+    id_topo_str = str(movimentacoes[0].get("id") or "").strip() if movimentacoes else ""
+    id_salvo_str = str(ultimo_id_word or "").strip()
+    id_topo_maior = (
+        id_topo_str.isdigit() and id_salvo_str.isdigit() and int(id_topo_str) > int(id_salvo_str)
+    )
+    if (
+        data_corte_word
+        and dt_topo_timeline
+        and dt_topo_timeline < data_corte_word
+        and not id_word_encontrado
+        and not id_topo_maior
+    ):
         for item_corte in movimentacoes:
             item_corte["_pje_nova"] = False
             item_corte["_pje_checkpoint_ok"] = True
