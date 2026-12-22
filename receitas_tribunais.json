@@ -1,0 +1,476 @@
+{
+  "PROJUDI_AM_1": {
+    "sistema": "PROJUDI",
+    "uf": "AM",
+    "grau": "1",
+    "incompleta": false,
+    "sem_mais_movimentacao": false,
+    "tipo_ref_word": "ID",
+    "atualizado_em": "19/11/2026 13:30:00",
+    "passos": [
+      {
+        "acao": "CLICAR",
+        "descricao": "Menu Processos",
+        "xpath": "/html/body/div[1]/div/div/table/tbody/tr/td/table/tbody/tr/td[8]/a/div/table/tbody/tr/td/font",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Submenu 1º Grau",
+        "xpath": "/html/body/div[11]/table/tbody/tr/td/table/tbody/tr[1]/td",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "PREENCHER_COMPLETO",
+        "descricao": "Barra de pesquisa do processo",
+        "xpath": "/html/body/div[1]/div[2]/form/fieldset/table/tbody/tr[4]/td[2]/input[1]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Botão Pesquisar",
+        "xpath": "/html/body/div[1]/div[2]/form/table/tbody/tr/td[2]/input",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Link do processo encontrado",
+        "xpath": "/html/body/div[1]/div[2]/form/table[2]/tbody/tr/td[2]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CAPTURAR_ID",
+        "descricao": "Último ID válido da movimentação",
+        "xpath": "/html/body/div[1]/div[2]/form/fieldset/table[3]/tbody/tr[2]/td/div/div/div/table/tbody/tr[3]/td[2]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR_EXPANDIR",
+        "descricao": "Sinal de + da movimentação",
+        "xpath": "/html/body/div[1]/div[2]/form/fieldset/table[3]/tbody/tr[2]/td/div/div/div/table/tbody/tr[3]/td[1]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "ABRIR_PDF_NOVA_ABA",
+        "descricao": "Link do arquivo PDF (abre em nova aba)",
+        "xpath": "/html/body/div[1]/div[2]/form/fieldset/table[3]/tbody/tr[2]/td/div/div/div/table/tbody/tr[4]/td/div/table/tbody/tr/td[5]/a",
+        "frame_path": [],
+        "fallback": {},
+        "gerar_pdf_seq": true
+      }
+    ],
+    "gerar_pdf_seq": true
+  },
+  "PROJUDI_*_1": {
+    "sistema": "PROJUDI",
+    "uf": "*",
+    "grau": "1",
+    "incompleta": false,
+    "sem_mais_movimentacao": false,
+    "tipo_ref_word": "ID",
+    "atualizado_em": "19/11/2026 13:30:00",
+    "passos": [
+      {
+        "acao": "CLICAR",
+        "descricao": "Menu Processos",
+        "xpath": "/html/body/div[1]/div/div/table/tbody/tr/td/table/tbody/tr/td[8]/a/div/table/tbody/tr/td/font",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Submenu 1º Grau",
+        "xpath": "/html/body/div[11]/table/tbody/tr/td/table/tbody/tr[1]/td",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "PREENCHER_COMPLETO",
+        "descricao": "Barra de pesquisa do processo",
+        "xpath": "/html/body/div[1]/div[2]/form/fieldset/table/tbody/tr[4]/td[2]/input[1]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Botão Pesquisar",
+        "xpath": "/html/body/div[1]/div[2]/form/table/tbody/tr/td[2]/input",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Link do processo encontrado",
+        "xpath": "/html/body/div[1]/div[2]/form/table[2]/tbody/tr/td[2]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CAPTURAR_ID",
+        "descricao": "Último ID válido da movimentação",
+        "xpath": "/html/body/div[1]/div[2]/form/fieldset/table[3]/tbody/tr[2]/td/div/div/div/table/tbody/tr[3]/td[2]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR_EXPANDIR",
+        "descricao": "Sinal de + da movimentação",
+        "xpath": "/html/body/div[1]/div[2]/form/fieldset/table[3]/tbody/tr[2]/td/div/div/div/table/tbody/tr[3]/td[1]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "ABRIR_PDF_NOVA_ABA",
+        "descricao": "Link do arquivo PDF (abre em nova aba)",
+        "xpath": "/html/body/div[1]/div[2]/form/fieldset/table[3]/tbody/tr[2]/td/div/div/div/table/tbody/tr[4]/td/div/table/tbody/tr/td[5]/a",
+        "frame_path": [],
+        "fallback": {},
+        "gerar_pdf_seq": true
+      }
+    ],
+    "gerar_pdf_seq": true
+  },
+  "PROJUDI_AM_2": {
+    "sistema": "PROJUDI",
+    "uf": "AM",
+    "grau": "2",
+    "incompleta": false,
+    "sem_mais_movimentacao": false,
+    "tipo_ref_word": "ID",
+    "atualizado_em": "02/12/2026 08:12:18",
+    "passos": [
+      {
+        "acao": "CLICAR",
+        "descricao": "Menu Processos",
+        "xpath": "/html/body/div[1]/div/div/table/tbody/tr/td/table/tbody/tr/td[8]/a/div/table/tbody/tr/td/font",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Submenu 2º Grau",
+        "xpath": "/html/body/div[11]/table/tbody/tr/td/table/tbody/tr[2]/td/a/div/table/tbody/tr/td[1]/font",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "PREENCHER_COMPLETO",
+        "descricao": "Barra de pesquisa do processo (2º Grau)",
+        "xpath": "/html/body/div[1]/div[2]/form/fieldset/table/tbody/tr[4]/td[2]/input[1]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Botão Pesquisar (2º Grau)",
+        "xpath": "/html/body/div[1]/div[2]/form/table/tbody/tr/td[2]/input",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Link do processo encontrado (2º Grau)",
+        "xpath": "/html/body/div[1]/div[2]/form/table[2]/tbody/tr/td[2]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Aba Movimentações (2º Grau)",
+        "xpath": "/html/body/div[1]/div[2]/form/fieldset/table[3]/tbody/tr[1]/td/div/ul/li[3]/div[2]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CAPTURAR_ID",
+        "descricao": "Último ID válido da movimentação (2º Grau)",
+        "xpath": "/html/body/div[1]/div[2]/form/fieldset/table[3]/tbody/tr[2]/td/div[3]/div/div/table/tbody/tr[5]/td[2]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR_EXPANDIR",
+        "descricao": "Sinal de + da movimentação (2º Grau)",
+        "xpath": "/html/body/div[1]/div[2]/form/fieldset/table[3]/tbody/tr[2]/td/div[3]/div/div/table/tbody/tr[5]/td[1]/a/img",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "ABRIR_PDF_NOVA_ABA",
+        "descricao": "Link do arquivo PDF (2º Grau; abre em nova aba)",
+        "xpath": "/html/body/div[1]/div[2]/form/fieldset/table[3]/tbody/tr[2]/td/div[3]/div/div/table/tbody/tr[6]/td/div/table/tbody/tr/td[5]/a",
+        "frame_path": [],
+        "fallback": {}
+      }
+    ]
+  },
+  "EPROC_*_1": {
+    "sistema": "EPROC",
+    "uf": "*",
+    "grau": "1",
+    "incompleta": false,
+    "sem_mais_movimentacao": false,
+    "tipo_ref_word": "ID",
+    "atualizado_em": "19/11/2026 13:30:00",
+    "passos": [
+      {
+        "acao": "CLICAR",
+        "descricao": "Menu Eproc 1º Grau",
+        "xpath": "/html/body/div[1]/div[3]/div[1]/nav/ul/li[5]/a/span[1]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Submenu Consulta Processual 1º Grau",
+        "xpath": "/html/body/div[1]/div[3]/div[1]/nav/ul/li[5]/ul/li[1]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "PREENCHER_COMPLETO",
+        "descricao": "Barra de pesquisa do processo",
+        "xpath": "/html/body/div[1]/div[3]/div[2]/div/div[1]/form/div[4]/fieldset/div[2]/dl/dd/input",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Botão Pesquisar",
+        "xpath": "/html/body/div[1]/div[3]/div[2]/div/div[1]/form/div[5]/button[1]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "EPROC_CAPTURAR_E_ABRIR_PDF",
+        "descricao": "Últimos IDs com documento + abrir PDFs em nova aba ou baixar ZIP",
+        "xpath": "/html/body/div[2]/div[3]/div[2]/div/div[1]/form[2]/div[3]/fieldset/div/table/tbody/tr[2]/td[5]/a[1]",
+        "xpath_id": "/html/body/div[2]/div[3]/div[2]/div/div[1]/form[2]/div[3]/fieldset/div/table/tbody/tr[2]/td[1]",
+        "gerar_pdf_evento": true,
+        "xpath_botao_imprimir": "/html/body/button",
+        "xpath_seta_download": "/html/body/div[2]/div[3]/div[2]/div/div[1]/form[2]/div[3]/fieldset/div/table/tbody/tr[2]/td[5]/div/button[1]",
+        "frame_path": [],
+        "fallback": {}
+      }
+    ]
+  },
+  "EPROC_*_2": {
+    "sistema": "EPROC",
+    "uf": "*",
+    "grau": "2",
+    "incompleta": false,
+    "sem_mais_movimentacao": false,
+    "tipo_ref_word": "ID",
+    "atualizado_em": "02/12/2026 08:59:15",
+    "passos": [
+      {
+        "acao": "CLICAR",
+        "descricao": "Menu Eproc 2º Grau",
+        "xpath": "/html/body/div[1]/div[3]/div[1]/nav/ul/li[4]/a/span[1]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Submenu Consulta Processual 2º Grau",
+        "xpath": "/html/body/div[1]/div[3]/div[1]/nav/ul/li[4]/ul/li/a/span[1]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "PREENCHER_COMPLETO",
+        "descricao": "Barra de pesquisa do processo (2º Grau)",
+        "xpath": "/html/body/div[1]/div[3]/div[2]/div/div[1]/form/div[4]/fieldset/div[2]/dl/dd/input",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Botão Pesquisar (2º Grau)",
+        "xpath": "/html/body/div[1]/div[3]/div[2]/div/div[1]/form/div[5]/button[1]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "EPROC_CAPTURAR_E_ABRIR_PDF",
+        "descricao": "Baixar ZIP dos documentos dos novos eventos e analisar PDFs",
+        "xpath": "/html/body/div[2]/div[3]/div[2]/div/div[1]/form[2]/div[3]/fieldset/div/table/tbody/tr[2]/td[5]/div/button[1]/i",
+        "xpath_id": "/html/body/div[2]/div[3]/div[2]/div/div[1]/form[2]/div[3]/fieldset/div/table/tbody/tr[2]/td[1]",
+        "tipo_documento": "zip_evento",
+        "gerar_pdf_evento": true,
+        "xpath_botao_imprimir": "/html/body/button",
+        "xpath_seta_download": "/html/body/div[2]/div[3]/div[2]/div/div[1]/form[2]/div[3]/fieldset/div/table/tbody/tr[2]/td[5]/div/button[1]",
+        "frame_path": [],
+        "fallback": {}
+      }
+    ]
+  },
+  "EPROC_SP_2": {
+    "sistema": "EPROC",
+    "uf": "SP",
+    "grau": "2",
+    "incompleta": false,
+    "sem_mais_movimentacao": false,
+    "tipo_ref_word": "ID",
+    "atualizado_em": "02/12/2026 08:59:15",
+    "passos": [
+      {
+        "acao": "CLICAR",
+        "descricao": "Menu Eproc 2º Grau",
+        "xpath": "/html/body/div[1]/div[3]/div[1]/nav/ul/li[4]/a/span[1]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Submenu Consulta Processual 2º Grau",
+        "xpath": "/html/body/div[1]/div[3]/div[1]/nav/ul/li[4]/ul/li/a/span[1]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "PREENCHER_COMPLETO",
+        "descricao": "Barra de pesquisa do processo (2º Grau)",
+        "xpath": "/html/body/div[1]/div[3]/div[2]/div/div[1]/form/div[4]/fieldset/div[2]/dl/dd/input",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Botão Pesquisar (2º Grau)",
+        "xpath": "/html/body/div[1]/div[3]/div[2]/div/div[1]/form/div[5]/button[1]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "EPROC_CAPTURAR_E_ABRIR_PDF",
+        "descricao": "Baixar ZIP dos documentos dos novos eventos e analisar PDFs",
+        "xpath": "/html/body/div[2]/div[3]/div[2]/div/div[1]/form[2]/div[3]/fieldset/div/table/tbody/tr[2]/td[5]/div/button[1]/i",
+        "xpath_id": "/html/body/div[2]/div[3]/div[2]/div/div[1]/form[2]/div[3]/fieldset/div/table/tbody/tr[2]/td[1]",
+        "tipo_documento": "zip_evento",
+        "gerar_pdf_evento": true,
+        "xpath_botao_imprimir": "/html/body/button",
+        "xpath_seta_download": "/html/body/div[2]/div[3]/div[2]/div/div[1]/form[2]/div[3]/fieldset/div/table/tbody/tr[2]/td[5]/div/button[1]",
+        "frame_path": [],
+        "fallback": {}
+      }
+    ]
+  },
+  "ESAJ_AM_1": {
+    "sistema": "ESAJ",
+    "uf": "AM",
+    "grau": "1",
+    "incompleta": false,
+    "sem_mais_movimentacao": false,
+    "tipo_ref_word": "ID",
+    "atualizado_em": "09/12/2026 09:43:43",
+    "passos": [
+      {
+        "acao": "CLICAR",
+        "descricao": "",
+        "xpath": "/html/body/table[3]/tbody/tr/td[1]/ul/li[2]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "",
+        "xpath": "/html/body/table[3]/tbody/tr/td[1]/ul/li[2]/ul/li[1]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "PREENCHER_COMPLETO",
+        "descricao": "",
+        "xpath": "/html/body/div[2]/form/section/div[2]/div/div[1]/div[1]/span[1]/input[1]",
+        "frame_path": [],
+        "fallback": {}
+      }
+    ]
+  },
+  "ESAJ_AM_2": {
+    "sistema": "ESAJ",
+    "uf": "AM",
+    "grau": "2",
+    "incompleta": false,
+    "sem_mais_movimentacao": false,
+    "tipo_ref_word": "ID",
+    "atualizado_em": "09/12/2026 09:45:28",
+    "passos": [
+      {
+        "acao": "CLICAR",
+        "descricao": "",
+        "xpath": "/html/body/div[2]/header/nav/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "",
+        "xpath": "/html/body/div[2]/aside[1]/div/nav/ul/li[1]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "",
+        "xpath": "/html/body/div[2]/aside[1]/div/nav/ul/li[1]/ul/li[2]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "PREENCHER_COMPLETO",
+        "descricao": "",
+        "xpath": "/html/body/div[2]/form/section/div[2]/div/div[1]/div[1]/span[1]/input[1]",
+        "frame_path": [],
+        "fallback": {}
+      }
+    ]
+  },
+  "ESAJ_AL_1": {
+    "sistema": "ESAJ",
+    "uf": "AL",
+    "grau": "1",
+    "incompleta": false,
+    "sem_mais_movimentacao": false,
+    "tipo_ref_word": "ID",
+    "atualizado_em": "09/12/2026 18:00:51",
+    "passos": [
+      {
+        "acao": "CLICAR",
+        "descricao": "home",
+        "xpath": "/html/body/header/nav/a/span[2]",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "consultas",
+        "xpath": "/html/body/aside[1]/div/nav/ul/li[1]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "consulta primeiro grau",
+        "xpath": "/html/body/aside[1]/div/nav/ul/li[1]/ul/li[1]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "digitar",
+        "xpath": "/html/body/div[2]/form/section/div[2]/div/div[1]/div[1]/span[1]/input[1]",
+        "frame_path": [],
+        "fallback": {}
+      }
+    ]
+  }
+}

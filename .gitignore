@@ -1,0 +1,54 @@
+# Credenciais, chaves e segredos (NUNCA versionar)
+controladoria-teste-*.json
+credenciais_google.json
+*.pem
+*.key
+*.pfx
+.env
+.env.*
+
+# Configurações e caches locais da estação
+config_ui.json
+agro_config.json
+pastas_clientes_mapeadas.json
+extrato_consolidado_cache.json
+extrato_gravacoes_esteira.json
+xpaths_pdf_aprendidos.json
+
+# Python / Ambiente virtual / Ferramentas
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.kilo/
+
+# Pastas de execução, logs, evidências e testes
+PDFs/
+checkpoints/
+checkpoints (TESTE)/
+diagnostico_extracao/
+diagnostico_extracao (TESTE)/
+prints_revisao/
+prints_revisao (TESTE)/
+relatorios_erros/
+relatorios_erros (TESTE)/
+relatorios_execucao/
+relatorios_execucao (TESTE)/
+relatorios_nao_encontrados/
+relatorios_nao_encontrados (TESTE)/
+word_teste/
+edge_robo_profile/
+teste/
+base/
+Nova pasta/
+gerador-resumos-automatico-main/
+
+# Temporários e documentos operacionais
+*.log
+*.diff
+*.tmp
+~$*
+*.docx
+*.xlsx
+*.pdf
