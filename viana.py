@@ -763,7 +763,20 @@ class AppEsteiraJuridica:
             text_color="#ffffff",
             command=self._iniciar_execucao,
         )
-        self.btn_iniciar.pack(side=tk.LEFT, padx=(0, 8))
+        self.btn_iniciar.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.btn_rodar_todas_sem_agro = ctk.CTkButton(
+            self.frame_botoes,
+            text="▶▶ Rodar Tudo (menos AGRO)",
+            height=38,
+            corner_radius=10,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            fg_color="#0f766e",
+            hover_color="#0d5f59",
+            text_color="#ffffff",
+            command=self._iniciar_todas_menos_agro,
+        )
+        self.btn_rodar_todas_sem_agro.pack(side=tk.LEFT, padx=(0, 6))
 
         self.btn_pausar = ctk.CTkButton(
             self.frame_botoes,
@@ -2793,18 +2806,31 @@ class AppEsteiraJuridica:
         self.var_modo_inicio.set("reprocessar_erros")
         self._iniciar_execucao()
 
+    def _iniciar_todas_menos_agro(self):
+        self._iniciar_execucao(executar_todas_menos_agro=True)
+
     # =========================================================================
     # CONTROLE DA EXECUÇÃO
     # =========================================================================
-    def _iniciar_execucao(self):
+    def _iniciar_execucao(self, executar_todas_menos_agro: bool = False):
         if self.validacao_cobertura_ativa:
             return
         if self.worker_thread and self.worker_thread.is_alive():
             return
 
         modulo = self.var_modulo.get()
+        if executar_todas_menos_agro:
+            _inc_gestao_lote = bool(self.var_extrato_incluir_gestao.get())
+            _plan_ext_lote = self.var_caminho_planilha_extrato.get().strip()
+            if _inc_gestao_lote:
+                if not _plan_ext_lote:
+                    messagebox.showwarning("Planilha Obrigatória", "Selecione a planilha da Gestão (.xlsx) para gerar também o Extrato ou desmarque 'Extrato da Gestão'.")
+                    return
+                if not os.path.exists(_plan_ext_lote):
+                    messagebox.showwarning("Planilha Não Encontrada", f"A planilha da Gestão informada não existe:\n{_plan_ext_lote}")
+                    return
 
-        if modulo == "AGRO":
+        elif modulo == "AGRO":
             if not self.var_caminho_cluster.get().strip():
                 messagebox.showwarning("Cluster Obrigatório", "Selecione a planilha Cluster (.xlsx) antes de iniciar o AGRO.")
                 return
@@ -2839,11 +2865,16 @@ class AppEsteiraJuridica:
         self.var_kpi_erros_proc.set("0")
         self.var_kpi_pertinentes.set("0")
         self.var_kpi_erros.set("0")
-        self.var_status_geral.set(f"Iniciando esteira ({modulo})...")
+        self.var_status_geral.set(
+            "Iniciando todas as esteiras (RJ → FL → Extrato)..."
+            if executar_todas_menos_agro
+            else f"Iniciando esteira ({modulo})..."
+        )
 
         self._salvar_preferencias_ui()
         self._interrupcao_forcada_cliques = 0
         self.btn_iniciar.configure(state=tk.DISABLED)
+        self.btn_rodar_todas_sem_agro.configure(state=tk.DISABLED)
         self.btn_reprocessar_hoje.configure(state=tk.DISABLED)
         self.btn_limpar_semana.configure(state=tk.DISABLED)
         self.btn_pausar.configure(state=tk.NORMAL, text="⏸ Pausar")
@@ -2888,7 +2919,83 @@ class AppEsteiraJuridica:
                 if ia_google is not None:
                     ia_google.configurar_ia_habilitada(usar_ia)
 
-                if modulo == "AGRO":
+                if executar_todas_menos_agro:
+                    self._log("\n" + "=" * 68)
+                    self._log("[LOTE COMPLETO] Iniciando sequência: 1/3 RJ → 2/3 FL → 3/3 Extrato")
+                    self._log("=" * 68)
+
+                    self.root.after(0, lambda: self.var_status_geral.set("▶ [1/3] Rodando esteira RJ..."))
+                    self._log("\n[ETAPA 1/3] Executando módulo RJ...")
+                    res_rj = executar_esteira_rj(**{**kwargs, "modulo": "RJ", "gerar_extrato_pos": False})
+                    if self.stop_event.is_set() or (res_rj or {}).get("interrompido"):
+                        res = {
+                            "fluxo_lote": "TODAS_MENOS_AGRO",
+                            "interrompido": True,
+                            "res_rj": res_rj or {},
+                            "res_fl": {},
+                            "res_extrato": {},
+                        }
+                    else:
+                        self.root.after(0, lambda: self.var_status_geral.set("▶ [2/3] Rodando esteira FL..."))
+                        self._log("\n[ETAPA 2/3] Executando módulo FL...")
+                        res_fl = executar_esteira_fl(**{**kwargs, "modulo": "FL", "gerar_extrato_pos": False})
+                        if self.stop_event.is_set() or (res_fl or {}).get("interrompido"):
+                            res = {
+                                "fluxo_lote": "TODAS_MENOS_AGRO",
+                                "interrompido": True,
+                                "res_rj": res_rj or {},
+                                "res_fl": res_fl or {},
+                                "res_extrato": {},
+                            }
+                        else:
+                            self.root.after(0, lambda: self.var_status_geral.set("▶ [3/3] Gerando Extrato (RJ e FL + RJ principal)..."))
+                            self._log("\n[ETAPA 3/3] Executando Extrato (RJ e FL + RJ principal)...")
+                            fonte_sel = self.var_fonte_extrato.get().split(" ")[0].strip().lower()
+                            plan_lote = self.var_caminho_planilha_extrato.get().strip()
+                            inc_gestao_lote = bool(self.var_extrato_incluir_gestao.get() and plan_lote and os.path.exists(plan_lote))
+                            res_ext = executar_extrato_gestao(
+                                caminho_planilha=plan_lote if inc_gestao_lote else "",
+                                fonte_modo=fonte_sel,
+                                dias_janela=3,
+                                horas_word_recente=72.0,
+                                abrir_outlook=bool(self.var_rascunho_outlook_extrato.get()),
+                                ambiente_teste=self.var_ambiente_teste.get(),
+                                filtros_sistemas=[s for s, var in self.vars_filtro_sistemas.items() if var.get()],
+                                filtro_uf=self.var_filtro_uf.get(),
+                                incluir_rj_fl=True,
+                                incluir_gestao=inc_gestao_lote,
+                                modo_inicio=self.var_modo_inicio.get(),
+                                stop_event=self.stop_event,
+                                pause_event=self.pause_event,
+                                retomar_event=self.retomar_event,
+                                log_cb=self._log,
+                                progresso_cb=self._atualizar_progresso,
+                                aguardar_retomada_cb=self._cb_aguardar_retomada_2fa,
+                                contadores_cb=self._atualizar_contadores,
+                            )
+                            tot_comb = (
+                                int((res_rj or {}).get("total", 0))
+                                + int((res_fl or {}).get("total", 0))
+                                + int((res_ext or {}).get("total", 0))
+                            )
+                            suc_comb = {}
+                            suc_comb.update((res_rj or {}).get("sucessos") or {})
+                            suc_comb.update((res_fl or {}).get("sucessos") or {})
+                            pastas_comb = list((res_rj or {}).get("pastas_nao_encontradas") or []) + list((res_fl or {}).get("pastas_nao_encontradas") or [])
+                            res = {
+                                "fluxo_lote": "TODAS_MENOS_AGRO",
+                                "interrompido": bool((res_ext or {}).get("interrompido")),
+                                "res_rj": res_rj or {},
+                                "res_fl": res_fl or {},
+                                "res_extrato": res_ext or {},
+                                "total": tot_comb,
+                                "sucessos": suc_comb,
+                                "pastas_nao_encontradas": pastas_comb,
+                                "caminho_html": (res_ext or {}).get("caminho_html", ""),
+                                "caminho_xlsx": (res_ext or {}).get("caminho_xlsx", ""),
+                                "caminho_relatorio": (res_rj or {}).get("caminho_relatorio") or (res_fl or {}).get("caminho_relatorio") or "",
+                            }
+                elif modulo == "AGRO":
                     venc_sel = self.var_vencimento_agro.get().split(" ")[0]
                     res = executar_esteira_agro(
                         caminho_cluster=self.var_caminho_cluster.get(),
@@ -2956,6 +3063,7 @@ class AppEsteiraJuridica:
         self.execucao_ativa = False
         self._interrupcao_forcada_cliques = 0
         self.btn_iniciar.configure(state=tk.NORMAL)
+        self.btn_rodar_todas_sem_agro.configure(state=tk.NORMAL)
         self.btn_reprocessar_hoje.configure(state=tk.NORMAL)
         self.btn_limpar_semana.configure(state=tk.NORMAL)
         self.btn_pausar.configure(state=tk.DISABLED, text="⏸ Pausar")
@@ -2989,7 +3097,24 @@ class AppEsteiraJuridica:
         self.var_kpi_pertinentes.set(str(qtd_suc))
         self.var_kpi_erros.set(str(len(resultado.get("pastas_nao_encontradas") or [])))
 
-        if self.var_modulo.get() == "AGRO":
+        if resultado.get("fluxo_lote") == "TODAS_MENOS_AGRO":
+            r_rj = resultado.get("res_rj") or {}
+            r_fl = resultado.get("res_fl") or {}
+            r_ex = resultado.get("res_extrato") or {}
+            self.var_status_geral.set(
+                f"Sequência concluída! RJ ({r_rj.get('total', 0)}) + FL ({r_fl.get('total', 0)}) + Extrato ({r_ex.get('total', 0)})."
+            )
+            messagebox.showinfo(
+                "Todas as Esteiras Concluídas (menos AGRO)",
+                f"Execução sequencial finalizada!\n\n"
+                f"• RJ: {r_rj.get('total', 0)} processo(s) | {len(r_rj.get('sucessos') or {})} cliente(s) alterado(s)\n"
+                f"• FL: {r_fl.get('total', 0)} processo(s) | {len(r_fl.get('sucessos') or {})} cliente(s) alterado(s)\n"
+                f"• Extrato (RJ e FL + RJ principal): {r_ex.get('total', 0)} processo(s)\n\n"
+                f"Extrato HTML: {resultado.get('caminho_html') or '-'}\n"
+                f"Extrato Excel: {resultado.get('caminho_xlsx') or '-'}",
+                parent=self.root,
+            )
+        elif self.var_modulo.get() == "AGRO":
             qtd_pend = len(resultado.get("pendentes_preparo") or [])
             self.var_status_geral.set(
                 f"AGRO Concluído! {tot} cliente(s) | {qtd_suc} relatório(s) Word gerado(s) | {qtd_pend} pendente(s) de preparo."

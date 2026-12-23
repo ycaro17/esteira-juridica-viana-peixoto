@@ -8452,6 +8452,7 @@ def _executar_esteira_com_gui(
     revisar_pdf_cb=None,
     revisar_scans_cb=None,
     somente_pasta_nova: bool = False,
+    gerar_extrato_pos: bool = True,
 ) -> dict:
     global AMBIENTE_TESTE, MODO_TESTE, MODO_CLOUDFLARE, MODO_GRAVACAO_RECEITAS, CAMINHO_DIARIO, _MODULO_ATUAL
 
@@ -11140,7 +11141,7 @@ def _executar_esteira_com_gui(
             processos_validacao=processos_validacao,
             processos_travados=processos_travados,
         )
-        if not AMBIENTE_TESTE and str(modulo or "").strip().upper() in ("RJ", "FL"):
+        if gerar_extrato_pos and not AMBIENTE_TESTE and str(modulo or "").strip().upper() in ("RJ", "FL"):
             try:
                 import threading
                 import extrato_gestao as _mod_ext_unico
