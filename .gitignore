@@ -12,6 +12,7 @@ config_ui.json
 agro_config.json
 pastas_clientes_mapeadas.json
 extrato_consolidado_cache.json
+extrato_checkpoint_cache*.json
 extrato_gravacoes_esteira.json
 xpaths_pdf_aprendidos.json
 cache_sem_2grau.json

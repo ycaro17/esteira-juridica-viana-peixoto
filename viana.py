@@ -2863,6 +2863,7 @@ class AppEsteiraJuridica:
                         filtro_uf=self.var_filtro_uf.get(),
                         incluir_rj_fl=bool(self.var_extrato_incluir_rj_fl.get()),
                         incluir_gestao=bool(self.var_extrato_incluir_gestao.get()),
+                        modo_inicio=self.var_modo_inicio.get(),
                         stop_event=self.stop_event,
                         pause_event=self.pause_event,
                         retomar_event=self.retomar_event,

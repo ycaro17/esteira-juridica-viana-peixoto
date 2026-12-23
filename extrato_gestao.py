@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
@@ -1039,6 +1040,51 @@ function exportarCSV() {{
     return caminho_html
 
 
+def _caminho_checkpoint_extrato() -> str:
+    nome = "extrato_checkpoint_cache_TESTE.json" if svc.AMBIENTE_TESTE else "extrato_checkpoint_cache.json"
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), nome)
+
+
+def _carregar_checkpoint_extrato(data_hoje_str: str) -> dict:
+    arq = _caminho_checkpoint_extrato()
+    if os.path.exists(arq):
+        try:
+            with open(arq, "r", encoding="utf-8") as f:
+                dados = json.load(f) or {}
+            if isinstance(dados, dict) and dados.get("data") == data_hoje_str and isinstance(dados.get("itens"), dict):
+                return {"data": data_hoje_str, "itens": dict(dados["itens"])}
+        except Exception:
+            pass
+    return {"data": data_hoje_str, "itens": {}}
+
+
+def _salvar_checkpoint_extrato(chk: dict) -> None:
+    arq = _caminho_checkpoint_extrato()
+    pasta = os.path.dirname(arq)
+    os.makedirs(pasta, exist_ok=True)
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix="ext_chk_", suffix=".tmp", dir=pasta)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(chk, f, ensure_ascii=False, indent=2)
+            f.flush()
+        os.replace(tmp_path, arq)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+def _chave_checkpoint_extrato(it: dict) -> str:
+    grupo = str(it.get("grupo_aba") or "RJ principal").strip()
+    dig = str(it.get("digitos") or it.get("numero_processo") or "").strip()
+    sis = str(it.get("sistema") or "").strip().upper()
+    uf = str(it.get("uf") or "").strip().upper()
+    return f"{grupo}|{dig}|{sis}|{uf}"
+
+
 def _caminho_cache_consolidado() -> str:
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "extrato_consolidado_cache.json")
 
@@ -1249,6 +1295,7 @@ def executar_extrato_gestao(
     filtro_uf: str = "TODOS",
     incluir_rj_fl: bool = True,
     incluir_gestao: bool = True,
+    modo_inicio: str = "zero",
     stop_event=None,
     pause_event=None,
     retomar_event=None,
@@ -1624,6 +1671,89 @@ def executar_extrato_gestao(
         f"[EXTRATO GESTÃO] Leitura inicial: {len(registros)} via Word | "
         f"{len(fila_portal)} pendente(s) de consulta no Portal."
     )
+
+    modo_norm = str(modo_inicio or "zero").strip().lower()
+    hoje_chk_str = hoje.strftime("%d/%m/%Y")
+    chk_ext = _carregar_checkpoint_extrato(hoje_chk_str)
+    if modo_norm in ("zero", "apagar_recomecar", "primeira_vez"):
+        if incluir_rj_fl and incluir_gestao:
+            chk_ext["itens"] = {}
+        else:
+            prefixos_limpar = []
+            if incluir_rj_fl:
+                prefixos_limpar.append("RJ e FL|")
+            if incluir_gestao:
+                prefixos_limpar.append("RJ principal|")
+            if prefixos_limpar:
+                chk_ext["itens"] = {
+                    k_c: v_c for k_c, v_c in chk_ext["itens"].items()
+                    if not any(k_c.startswith(pf) for pf in prefixos_limpar)
+                }
+        _salvar_checkpoint_extrato(chk_ext)
+    elif modo_norm in ("checkpoint", "reprocessar_erros"):
+        # Se ainda não houver checkpoint de hoje, semeia com o cache consolidado de hoje
+        # (ex.: execução anterior de 201 processos com 11 erros -> reprocessa só os 11)
+        if not chk_ext["itens"]:
+            cache_seed = _carregar_cache_consolidado()
+            blocos_seed = []
+            if incluir_rj_fl:
+                blocos_seed.append(cache_seed.get("rj_fl") or {})
+            if incluir_gestao:
+                blocos_seed.append(cache_seed.get("rj_principal") or {})
+            qtd_seed_ok = 0
+            qtd_seed_err = 0
+            for blk_s in blocos_seed:
+                if not str(blk_s.get("data") or "").startswith(hoje_chk_str):
+                    continue
+                for r_s in (blk_s.get("registros") or []):
+                    if not isinstance(r_s, dict):
+                        continue
+                    k_s = _chave_checkpoint_extrato(r_s)
+                    tem_err_s = bool(r_s.get("erro"))
+                    chk_ext["itens"][k_s] = {
+                        "status": "ERRO" if tem_err_s else "OK",
+                        "movs_recentes": list(r_s.get("movs_recentes") or []),
+                        "ultima_mov": r_s.get("ultima_mov") or "",
+                        "ultima_data": r_s.get("ultima_data") or "",
+                        "origem": r_s.get("origem") or "Portal",
+                        "erro": r_s.get("erro") or "",
+                        "ts": float(blk_s.get("ts") or time.time()),
+                    }
+                    if tem_err_s:
+                        qtd_seed_err += 1
+                    else:
+                        qtd_seed_ok += 1
+            if chk_ext["itens"]:
+                _salvar_checkpoint_extrato(chk_ext)
+                _log(f"[CHECKPOINT EXTRATO] Base recuperada de hoje: {qtd_seed_ok} OK | {qtd_seed_err} pendente(s)/erro(s).")
+
+        if fila_portal:
+            fila_pendente = []
+            qtd_pulados_chk = 0
+            for it_f in fila_portal:
+                ch_f = _chave_checkpoint_extrato(it_f)
+                item_chk = chk_ext["itens"].get(ch_f)
+                if isinstance(item_chk, dict) and item_chk.get("status") == "OK" and not item_chk.get("erro"):
+                    reg_rest = dict(it_f)
+                    reg_rest.pop("word_info", None)
+                    reg_rest.update({
+                        "movs_recentes": list(item_chk.get("movs_recentes") or []),
+                        "ultima_mov": item_chk.get("ultima_mov") or "",
+                        "ultima_data": item_chk.get("ultima_data") or "",
+                        "origem": item_chk.get("origem") or "Checkpoint Portal",
+                        "erro": "",
+                    })
+                    registros.append(reg_rest)
+                    sucessos += 1
+                    qtd_pulados_chk += 1
+                else:
+                    fila_pendente.append(it_f)
+            fila_portal = fila_pendente
+            _log(
+                f"[CHECKPOINT EXTRATO] Pulado(s) do checkpoint: {qtd_pulados_chk} | "
+                f"Restam {len(fila_portal)} processo(s) para consultar no Portal."
+            )
+
     if contadores_cb:
         contadores_cb(sucessos, erros)
 
@@ -1952,6 +2082,18 @@ def executar_extrato_gestao(
                     "origem": reg.get("origem") or "Portal",
                     "erro": reg.get("erro") or "",
                 }
+                if not (stop_event and stop_event.is_set()):
+                    ch_item = _chave_checkpoint_extrato(it)
+                    chk_ext["itens"][ch_item] = {
+                        "status": "ERRO" if reg.get("erro") else "OK",
+                        "movs_recentes": list(reg.get("movs_recentes") or []),
+                        "ultima_mov": reg.get("ultima_mov") or "",
+                        "ultima_data": reg.get("ultima_data") or "",
+                        "origem": reg.get("origem") or "Portal",
+                        "erro": reg.get("erro") or "",
+                        "ts": time.time(),
+                    }
+                    _salvar_checkpoint_extrato(chk_ext)
                 registros.append(reg)
                 if contadores_cb:
                     contadores_cb(sucessos, erros)
