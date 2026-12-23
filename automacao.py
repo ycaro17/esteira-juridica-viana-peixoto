@@ -3068,7 +3068,9 @@ class WatchdogProcesso:
         porta_cdp: int = 9222,
         info_proc: dict = None,
         teto_absoluto_seg: float = TIMEOUT_TETO_ABSOLUTO_PROCESSO_SEG,
+        ativo: bool = True,
     ):
+        self.ativo = bool(ativo)
         self.limite_seg = float(limite_seg)
         self.teto_absoluto_seg = float(teto_absoluto_seg or 0.0)
         self.stop_event = stop_event
@@ -3155,6 +3157,8 @@ class WatchdogProcesso:
 
     def __enter__(self):
         global _WATCHDOG_ATUAL
+        if not self.ativo:
+            return self
         with _WATCHDOG_LOCK:
             self._anterior_watchdog = _WATCHDOG_ATUAL
             _WATCHDOG_ATUAL = self
@@ -3168,6 +3172,8 @@ class WatchdogProcesso:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         global _WATCHDOG_ATUAL
+        if not self.ativo:
+            return False
         self._stop_wd.set()
         if self._thread is not None and self._thread.is_alive():
             try:
@@ -9387,6 +9393,7 @@ def _executar_esteira_com_gui(
                         "cliente": empresa,
                         "modulo": modulo,
                     },
+                    ativo=(str(modo_inicio or "").strip().lower() != "reprocessar_erros"),
                 )
                 wd_proc.__enter__()
                 while True:

@@ -1845,6 +1845,7 @@ def executar_extrato_gestao(
                         "cliente": it["cliente"],
                         "modulo": "EXTRATO",
                     },
+                    ativo=(modo_norm != "reprocessar_erros"),
                 )
                 wd_ext.__enter__()
                 try:
