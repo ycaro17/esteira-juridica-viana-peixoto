@@ -37,6 +37,7 @@ from automacao import (
     executar_esteira_rj,
     extrair_processos_por_tribunal_grau,
     limpar_arquivos_antigos_relatorios_diagnosticos,
+    limpar_semana_execucao,
     limpar_todos_relatorios_diagnosticos_checkpoints,
     listar_abas_diario,
     obter_pasta_diagnostico,
@@ -823,6 +824,20 @@ class AppEsteiraJuridica:
         )
         self.btn_reprocessar_hoje.pack(side=tk.LEFT, padx=4)
 
+        self.btn_limpar_semana = ctk.CTkButton(
+            self.frame_botoes,
+            text="🧹 Limpar Semana",
+            height=36,
+            corner_radius=10,
+            fg_color="#ffffff",
+            text_color=texto_escuro,
+            border_width=1,
+            border_color="#d6d3cb",
+            hover_color="#edeae2",
+            command=self._limpar_semana,
+        )
+        self.btn_limpar_semana.pack(side=tk.LEFT, padx=4)
+
         self.btn_parar = ctk.CTkButton(
             self.frame_botoes,
             text="⏹ Parar",
@@ -1010,6 +1025,12 @@ class AppEsteiraJuridica:
             "Limpar relatórios/diagnósticos >48 h (preserva Word)",
             self._limpar_arquivos_antigos,
         ).grid(row=0, column=1, sticky="ew", padx=4, pady=4)
+
+        _btn_manut(
+            grid_limp,
+            "Limpar semana completa (checkpoints + cache Extrato)",
+            self._limpar_semana,
+        ).grid(row=1, column=0, columnspan=2, sticky="ew", padx=4, pady=(2, 4))
 
         ctk.CTkLabel(
             aba_manut,
@@ -2088,6 +2109,43 @@ class AppEsteiraJuridica:
         else:
             messagebox.showinfo("Limpeza Concluída", mensagem)
 
+    def _limpar_semana(self):
+        if self.execucao_ativa or self.validacao_cobertura_ativa or (self.worker_thread and self.worker_thread.is_alive()):
+            messagebox.showwarning(
+                "Execução em andamento",
+                "Aguarde a execução terminar antes de limpar os dados da semana.",
+                parent=self.root,
+            )
+            return
+        if not messagebox.askyesno(
+            "Limpar Semana — Começar do Zero",
+            "Deseja zerar todos os dados da semana para rodar tudo como 1ª vez?\n\n"
+            "Será removido:\n"
+            "• Checkpoints e snapshots (RJ, FL e Extrato)\n"
+            "• Gravações e cache consolidado do Extrato\n"
+            "• Relatórios, logs de erro e diagnósticos\n\n"
+            "Preservados: documentos Word dos clientes, pastas mapeadas, receitas, "
+            "cache de 2º grau e configurações do Whom.",
+            parent=self.root,
+        ):
+            return
+        res = limpar_semana_execucao()
+        self.var_modo_inicio.set("zero")
+        self._atualizar_lista_pastas_faltantes()
+        self._carregar_checkpoint_cobertura()
+        falhas = res.get("falhas") or []
+        removidos = int(res.get("removidos", 0))
+        self.var_status_geral.set("Semana limpa — pronto para rodar do zero.")
+        self._log(f"[LIMPAR SEMANA] {removidos} arquivo(s) removido(s); modo ajustado para 'Iniciar do Zero'.")
+        mensagem = f"Semana zerada com sucesso ({removidos} arquivo(s) removido(s)).\nModo ajustado para 'Iniciar do Zero'."
+        if falhas:
+            mensagem += f"\n\n{len(falhas)} arquivo(s) não puderam ser removidos; consulte o log."
+            for falha in falhas:
+                self._log(f"[LIMPEZA SEMANA ERRO] {falha['arquivo']}: {falha['erro']}")
+            messagebox.showwarning("Limpeza Parcial", mensagem, parent=self.root)
+        else:
+            messagebox.showinfo("Semana Limpa", mensagem, parent=self.root)
+
     def _limpar_arquivos_antigos(self):
         if not messagebox.askyesno(
             "Confirmar Limpeza de Arquivos Antigos",
@@ -2787,6 +2845,7 @@ class AppEsteiraJuridica:
         self._interrupcao_forcada_cliques = 0
         self.btn_iniciar.configure(state=tk.DISABLED)
         self.btn_reprocessar_hoje.configure(state=tk.DISABLED)
+        self.btn_limpar_semana.configure(state=tk.DISABLED)
         self.btn_pausar.configure(state=tk.NORMAL, text="⏸ Pausar")
         self.btn_parar.configure(state=tk.NORMAL)
         self.execucao_ativa = True
@@ -2898,6 +2957,7 @@ class AppEsteiraJuridica:
         self._interrupcao_forcada_cliques = 0
         self.btn_iniciar.configure(state=tk.NORMAL)
         self.btn_reprocessar_hoje.configure(state=tk.NORMAL)
+        self.btn_limpar_semana.configure(state=tk.NORMAL)
         self.btn_pausar.configure(state=tk.DISABLED, text="⏸ Pausar")
         self.btn_retomar_2fa.configure(state=tk.DISABLED)
         self.btn_finalizar_grav.configure(state=tk.DISABLED)

@@ -8258,6 +8258,32 @@ def limpar_todos_relatorios_diagnosticos_checkpoints() -> dict:
     return {"removidos": removidos, "falhas": falhas}
 
 
+def limpar_semana_execucao() -> dict:
+    """Limpa checkpoints, gravações, caches do Extrato e relatórios para recomeçar a semana do zero."""
+    res = limpar_todos_relatorios_diagnosticos_checkpoints()
+    removidos = int(res.get("removidos", 0))
+    falhas = list(res.get("falhas") or [])
+
+    base = os.path.dirname(os.path.abspath(__file__))
+    arquivos_cache = (
+        "extrato_consolidado_cache.json",
+        "extrato_gravacoes_esteira.json",
+        "extrato_checkpoint_cache.json",
+        "extrato_checkpoint_cache_TESTE.json",
+    )
+    for nome_arq in arquivos_cache:
+        caminho = os.path.join(base, nome_arq)
+        if not os.path.exists(caminho):
+            continue
+        try:
+            os.remove(caminho)
+            removidos += 1
+        except OSError as erro:
+            falhas.append({"arquivo": caminho, "erro": str(erro)})
+
+    return {"removidos": removidos, "falhas": falhas}
+
+
 def limpar_arquivos_antigos_relatorios_diagnosticos() -> dict:
     base = os.path.dirname(os.path.abspath(__file__))
     pastas_alvo = (
