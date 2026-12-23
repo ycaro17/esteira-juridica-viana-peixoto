@@ -3479,6 +3479,13 @@ def acessar_portal_whom(
                 for _fr_gw in pagina_tribunal.frames:
                     if _fr_gw != pagina_tribunal.main_frame:
                         try:
+                            if _fr_gw.is_detached():
+                                continue
+                            _u_gw = str(getattr(_fr_gw, "url", "") or "").strip().lower()
+                            if not _u_gw or _u_gw.startswith(("about:", "chrome-extension:", "javascript:", "data:")):
+                                continue
+                            if any(k in _u_gw for k in ("recaptcha", "google.com", "gstatic.com", "hcaptcha.com", "cloudflare.com")):
+                                continue
                             partes_gw.append(_fr_gw.locator("body").inner_text(timeout=400) or "")
                         except Exception:
                             pass
@@ -3929,6 +3936,60 @@ def analisar_scan_pdf_com_ia(
     return "", ""
 
 
+def _frames_seguros_portal(pagina, permitir_viewer: bool = False, apenas_mesma_origem: bool = True) -> list:
+    """Retorna apenas frames seguros da página, ignorando frames vazios, about:blank e CAPTCHAs terceiros."""
+    if pagina is None:
+        return []
+    try:
+        if pagina.is_closed():
+            return []
+        main_fr = pagina.main_frame
+    except Exception:
+        return []
+    url_base = str(getattr(pagina, "url", "") or "").strip()
+    host_base = ""
+    try:
+        host_base = urllib.parse.urlparse(url_base).netloc.lower()
+    except Exception:
+        host_base = ""
+    terceiros_ignorar = ("recaptcha", "google.com", "gstatic.com", "hcaptcha.com", "cloudflare.com", "ntp.msn.com")
+    seguros = []
+    vistos = set()
+    candidatos = [main_fr]
+    try:
+        for fr in pagina.frames:
+            if fr is not main_fr and fr != main_fr:
+                candidatos.append(fr)
+    except Exception:
+        pass
+    for fr in candidatos:
+        if fr is None or id(fr) in vistos:
+            continue
+        vistos.add(id(fr))
+        if fr is not main_fr and fr != main_fr:
+            try:
+                if fr.is_detached():
+                    continue
+            except Exception:
+                continue
+            u = str(getattr(fr, "url", "") or "").strip().lower()
+            if not u or u.startswith(("about:", "chrome-extension:", "javascript:", "data:", "blob:")):
+                continue
+            if any(t in u for t in terceiros_ignorar):
+                continue
+            if not permitir_viewer and ("viewer.html" in u or "/pdfjs/" in u):
+                continue
+            if apenas_mesma_origem and host_base:
+                try:
+                    host_fr = urllib.parse.urlparse(u).netloc.lower()
+                    if host_fr and host_fr != host_base:
+                        continue
+                except Exception:
+                    continue
+        seguros.append(fr)
+    return seguros
+
+
 def analisar_documento_tela_com_ia(
     aba_detalhes,
     tipo_doc: str = "",
@@ -3949,7 +4010,7 @@ def analisar_documento_tela_com_ia(
     except Exception:
         pass
     print(f"  [DOC IA TELA] Extraindo conteúdo de '{tipo_doc or 'Documento'}' na tela...")
-    frames = [aba_detalhes.main_frame] + [f for f in aba_detalhes.frames if f != aba_detalhes.main_frame]
+    frames = _frames_seguros_portal(aba_detalhes, permitir_viewer=True, apenas_mesma_origem=True)
 
     # 1. Tenta extrair o texto real do PDF direto do PDFViewerApplication (PDF.js)
     texto_pdfjs = ""
@@ -4892,8 +4953,9 @@ def ler_conteudo_painel_lateral(
         
         # Tentar obter URL do PDF via iframe/embed/object
         pdf_url = None
+        frames_seguros = _frames_seguros_portal(aba_detalhes, permitir_viewer=False, apenas_mesma_origem=True)
         try:
-            for f in [aba_detalhes.main_frame] + [fr for fr in aba_detalhes.frames if fr != aba_detalhes.main_frame]:
+            for f in frames_seguros:
                 url = f.evaluate(r"""() => {
                     const els = document.querySelectorAll('iframe[src], embed[src], object[data]');
                     for (const el of els) {
@@ -4906,6 +4968,16 @@ def ler_conteudo_painel_lateral(
                     return '';
                 }""")
                 if url:
+                    if "viewer.html" in url.lower() or "/pdfjs/" in url.lower():
+                        try:
+                            qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+                            for kq in ("file", "url", "src"):
+                                vals = qs.get(kq) or []
+                                if vals:
+                                    url = urllib.parse.urljoin(str(getattr(aba_detalhes, "url", "") or ""), vals[0])
+                                    break
+                        except Exception:
+                            pass
                     pdf_url = url
                     break
         except Exception:
@@ -4916,7 +4988,7 @@ def ler_conteudo_painel_lateral(
         # DOWNLOAD OBRIGATORIO + LEITURA LOCAL
         texto_extraido, is_scanned, caminho_pdf_salvo, erro = _baixar_e_ler_pdf_obrigatorio(
             aba_detalhes=aba_detalhes,
-            frames=[aba_detalhes.main_frame] + [f for f in aba_detalhes.frames if f != aba_detalhes.main_frame],
+            frames=frames_seguros,
             fim_limite=fim_painel,
             xpath_download=xpath_download,
             pdf_url=pdf_url,

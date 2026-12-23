@@ -210,6 +210,70 @@ def obter_url_consulta_direta_pje(url_atual: str) -> str:
     return None
 
 
+def _frames_seguros_pje(pagina, permitir_viewer: bool = False, apenas_mesma_origem: bool = True) -> list:
+    """Retorna apenas frames seguros para evaluate/locator, ignorando frames vazios, about:blank e CAPTCHAs terceiros."""
+    if pagina is None:
+        return []
+    try:
+        if pagina.is_closed():
+            return []
+    except Exception:
+        return []
+    try:
+        main_fr = pagina.main_frame
+    except Exception:
+        return [pagina]
+    url_base = str(getattr(pagina, "url", "") or "").strip()
+    host_base = ""
+    try:
+        host_base = urllib.parse.urlparse(url_base).netloc.lower()
+    except Exception:
+        host_base = ""
+    terceiros_ignorar = (
+        "recaptcha",
+        "google.com",
+        "gstatic.com",
+        "hcaptcha.com",
+        "cloudflare.com",
+        "ntp.msn.com",
+    )
+    seguros = []
+    vistos = set()
+    candidatos = [main_fr]
+    try:
+        for fr in pagina.frames:
+            if fr is not main_fr and fr != main_fr:
+                candidatos.append(fr)
+    except Exception:
+        pass
+    for fr in candidatos:
+        if fr is None or id(fr) in vistos:
+            continue
+        vistos.add(id(fr))
+        if fr is not main_fr and fr != main_fr:
+            try:
+                if fr.is_detached():
+                    continue
+            except Exception:
+                continue
+            u = str(getattr(fr, "url", "") or "").strip().lower()
+            if not u or u.startswith(("about:", "chrome-extension:", "javascript:", "data:", "blob:")):
+                continue
+            if any(t in u for t in terceiros_ignorar):
+                continue
+            if not permitir_viewer and ("viewer.html" in u or "/pdfjs/" in u):
+                continue
+            if apenas_mesma_origem and host_base:
+                try:
+                    host_fr = urllib.parse.urlparse(u).netloc.lower()
+                    if host_fr and host_fr != host_base:
+                        continue
+                except Exception:
+                    continue
+        seguros.append(fr)
+    return seguros
+
+
 def localizar_campos_numero_pje(page):
     seletores_container = (
         f"xpath={BASE_XPATH_NUM}/input",
@@ -217,7 +281,7 @@ def localizar_campos_numero_pje(page):
         "xpath=/html/body/div[5]/div/div/div/div[2]/form/div[1]/div/div/div[5]/div/div/div[2]/input",
         "xpath=//form//div[5]/div/div/div[2]/input[@type='text']",
     )
-    for frame in [page] + list(page.frames):
+    for frame in _frames_seguros_pje(page):
         try:
             loc_abs = frame.locator("xpath=" + " | ".join(XPATHS_CAMPOS_NUM_ABSOLUTOS))
             if loc_abs.count() == 6 and loc_abs.first.is_visible():
@@ -240,7 +304,7 @@ def fechar_modal_certificado_pje(page, timeout_seg: float = 2.0) -> None:
     tentativas_fechar = 0
     while time.time() < fim_modal and tentativas_fechar < 3:
         fechou_nesta_rodada = False
-        for frame in [page] + list(page.frames):
+        for frame in _frames_seguros_pje(page):
             try:
                 btn_ma = frame.locator(
                     "xpath=/html/body/div[7]/div[2]/div/div[2]/div/form/span/i | "
@@ -301,7 +365,7 @@ def _esta_em_cloudflare(page) -> bool:
 
 def _token_captcha_ja_resolvido(page) -> bool:
     """Retorna True se algum campo oculto ou API JS do CAPTCHA já tiver token preenchido."""
-    for fr in [page] + list(page.frames):
+    for fr in _frames_seguros_pje(page, permitir_viewer=False, apenas_mesma_origem=False):
         try:
             url_fr = (getattr(fr, "url", "") or "").lower()
             if any(k in url_fr for k in ("viewer.html", ".pdf", "binario", "download", "blob:")):
@@ -1560,15 +1624,7 @@ def _marcar_icone_imprimir_pje(
     elemento marcado. ``permitir_painel`` libera o painel de detalhe mesmo sem
     o ID no texto (usado logo após abrir o documento pelo link).
     """
-    try:
-        frames = [aba_detalhes.main_frame] + list(aba_detalhes.frames)
-    except Exception:
-        frames = [aba_detalhes]
-    vistos = set()
-    for fr in frames:
-        if id(fr) in vistos:
-            continue
-        vistos.add(id(fr))
+    for fr in _frames_seguros_pje(aba_detalhes):
         try:
             marcado = fr.evaluate(
                 r"""(args) => {
@@ -1805,21 +1861,17 @@ def _marcar_icone_imprimir_pje(
 
 
 def _extrair_urls_pdf_embed_pje(pagina, id_mov: str = "", exigir_id_mov: bool = False) -> list:
-    """Localiza URLs de PDF embutidas em iframe/embed/object dentro da página do PJe."""
+    """Localiza URLs de PDF embutidas em iframe/embed/object dentro da página do PJe (desembrulhando PDF.js viewer.html?file=)."""
     urls = []
     if pagina is None or pagina.is_closed():
         return urls
     base_url = str(getattr(pagina, "url", "") or "")
     try:
-        frames = [pagina.main_frame] + [fr for fr in pagina.frames if fr != pagina.main_frame]
+        main_fr = pagina.main_frame
     except Exception:
-        frames = [pagina]
-    vistos = set()
+        main_fr = None
     id_str = str(id_mov or "").strip()
-    for fr in frames:
-        if id(fr) in vistos:
-            continue
-        vistos.add(id(fr))
+    for fr in _frames_seguros_pje(pagina, permitir_viewer=False, apenas_mesma_origem=True):
         try:
             encontrados = fr.evaluate(
                 r"""() => {
@@ -1840,6 +1892,23 @@ def _extrair_urls_pdf_embed_pje(pagina, id_mov: str = "", exigir_id_mov: bool = 
                 continue
             if not u.lower().startswith(("http://", "https://")) and base_url.lower().startswith(("http://", "https://")):
                 u = urllib.parse.urljoin(base_url, u)
+            # Desembrulha URLs do PDF.js (ex.: /pje/js/pdfjs/web/viewer.html?file=%2Fpje%2Fseam%2F...%2Fdownload%2F123)
+            if "viewer.html" in u.lower() or "/pdfjs/" in u.lower():
+                unwrapped = ""
+                try:
+                    qs_u = urllib.parse.parse_qs(urllib.parse.urlparse(u).query)
+                    for k_u in ("file", "url", "src"):
+                        vals_u = [v for v in (qs_u.get(k_u) or []) if str(v or "").strip() and not str(v).strip().lower().startswith("blob:")]
+                        if vals_u:
+                            unwrapped = str(vals_u[0]).strip()
+                            break
+                except Exception:
+                    unwrapped = ""
+                if not unwrapped:
+                    continue
+                u = unwrapped.split("#")[0].strip()
+                if not u.lower().startswith(("http://", "https://")) and base_url.lower().startswith(("http://", "https://")):
+                    u = urllib.parse.urljoin(base_url, u)
             low = u.lower()
             if not any(k in low for k in ("documento/download", "binario", "download", ".pdf")):
                 continue
@@ -1847,6 +1916,8 @@ def _extrair_urls_pdf_embed_pje(pagina, id_mov: str = "", exigir_id_mov: bool = 
                 continue
             if u not in urls:
                 urls.append(u)
+        if urls and main_fr is not None and fr == main_fr:
+            break
     return urls
 
 
@@ -1990,7 +2061,7 @@ def _ajax_pje_em_andamento(frame) -> bool:
 def _pdf_de_pagina_blob_pje(pagina) -> bytes:
     """Extrai os bytes quando o visualizador abre o PDF em URL blob:."""
     return _pdf_de_blob_em_frames(
-        [pagina.main_frame] + list(pagina.frames), pagina.url
+        _frames_seguros_pje(pagina, permitir_viewer=True, apenas_mesma_origem=True), pagina.url
     )
 
 
@@ -2566,8 +2637,8 @@ def _imprimir_e_ler_movimentacao_pje(
                 # O blob pertence à origem do PJe; busca nos frames da própria
                 # aba de detalhes, não na página de extensão do visualizador.
                 pdf_bytes = _pdf_de_blob_em_frames(
-                    [aba_detalhes.main_frame] + list(aba_detalhes.frames)
-                    + [pagina_print.main_frame] + list(pagina_print.frames),
+                    _frames_seguros_pje(aba_detalhes, permitir_viewer=True, apenas_mesma_origem=True)
+                    + _frames_seguros_pje(pagina_print, permitir_viewer=True, apenas_mesma_origem=True),
                     url_real,
                 )
                 if pdf_bytes:
@@ -3446,7 +3517,7 @@ def consultar_processo_pje(
             if assinatura_atual != assinatura_antes and any(assinatura_atual):
                 return True
             try:
-                for fr in [pagina.main_frame] + list(pagina.frames):
+                for fr in _frames_seguros_pje(pagina):
                     try:
                         tem_id_no_painel = fr.evaluate(r"""(idDoc) => {
                             const painel = document.querySelector(
