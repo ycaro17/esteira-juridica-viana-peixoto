@@ -986,7 +986,10 @@ function render() {{
     }} else if (d.erro) {{
       movsHtml = `<div class="mov-item ref" style="border-left-color:#dc2626;color:#991b1b;">${{esc(d.erro)}}</div>`;
     }} else {{
-      movsHtml = '<span style="color:#94a3b8;">Sem movimentações localizadas.</span>';
+      const msgVazio = (abaAtiva === 'RJ e FL')
+        ? 'Sem novas movimentações gravadas pelo robô.'
+        : 'Sem movimentação nos últimos {dias_janela} dias.';
+      movsHtml = `<span style="color:#64748b;">${{msgVazio}}</span>`;
     }}
 
     return `<tr>
@@ -1112,7 +1115,18 @@ def gerar_excel_extrato_unico(
                     f"[{m.get('data') or ''}] {m.get('texto') or ''}".strip() for m in movs
                 )
             elif it.get("ultima_mov"):
-                txt_movs = f"Última registrada: {it.get('ultima_mov')}"
+                prefixo_sem = (
+                    "Sem novas movimentações gravadas pelo robô."
+                    if eh_geral
+                    else f"Sem movimentação nos últimos {int(resumo_meta.get('dias_janela') or 3)} dias."
+                )
+                txt_movs = f"{prefixo_sem} Última registrada: {it.get('ultima_mov')}"
+            elif not it.get("erro"):
+                txt_movs = (
+                    "Sem novas movimentações gravadas pelo robô."
+                    if eh_geral
+                    else f"Sem movimentação nos últimos {int(resumo_meta.get('dias_janela') or 3)} dias."
+                )
             else:
                 txt_movs = ""
             ws.append([
@@ -1722,7 +1736,9 @@ def executar_extrato_gestao(
                                     stop_event=stop_event,
                                 )
                                 if not pg_res or isinstance(pg_res, str):
-                                    ultimo_motivo_erro = f"Falha ao abrir PJe {it['uf']} {grau}ºG no Whom ({pg_res or 'sem retorno'})"
+                                    msg_whom_err = f"Falha ao abrir PJe {it['uf']} {grau}ºG no Whom ({pg_res or 'sem retorno'})"
+                                    if not ultimo_motivo_erro or str(pg_res) != "STATUS_SEM_TRIBUNAL":
+                                        ultimo_motivo_erro = msg_whom_err
                                     continue
                                 pg = pg_res
                                 cache_pje[("pje", it["uf"], grau)] = pg
@@ -1779,9 +1795,104 @@ def executar_extrato_gestao(
                         elif res_ac.get("erro_detalhe"):
                             reg["erro"] = res_ac["erro_detalhe"]
                     else:
-                        # Outros sistemas: aproveita o que já consta no Word se existir e sinaliza consulta simplificada
-                        if not reg["ultima_mov"]:
-                            reg["erro"] = f"Sistema {it['sistema'].upper()} {it['uf']} aguardando consulta via receita."
+                        sis_outro = str(it["sistema"] or "").strip().lower()
+                        uf_outro = str(it["uf"] or "").strip().upper()
+                        graus_rec = svc._graus_disponiveis_sistema(sis_outro, uf_outro, it["numero_processo"])
+                        algum_grau_rec_ok = False
+                        tem_receita_algum_grau = False
+                        ultimo_erro_rec = ""
+                        ultimo_resumo_antigo = ""
+                        ultima_dt_antiga = ""
+                        for grau_r in graus_rec:
+                            reg_rec_cfg = svc.obter_registro_receita(sis_outro, uf_outro, grau_r)
+                            passos_rec = (reg_rec_cfg or {}).get("passos") or []
+                            if not passos_rec and not (reg_rec_cfg or {}).get("sem_mais_movimentacao"):
+                                continue
+                            tem_receita_algum_grau = True
+                            if hasattr(svc, "pulsar_watchdog_progresso"):
+                                svc.pulsar_watchdog_progresso(f"Extrato {sis_outro.upper()} {uf_outro} {grau_r}G")
+                            pg_rec = cache_pje.get((sis_outro, uf_outro, grau_r))
+                            if pg_rec is None or pg_rec.is_closed():
+                                termo_w, filtro_w, cand_w = svc._obter_parametros_acesso_whom(sis_outro, uf_outro, grau_r)
+                                pg_res = svc.acessar_portal_whom(
+                                    context, termo_w, filtro_extra=filtro_w,
+                                    sistema=sis_outro, uf=uf_outro, grau=grau_r,
+                                    numero_processo=it["numero_processo"], cliente=it["cliente"],
+                                    candidatos_adicionais=cand_w, preservar_paginas=list(cache_pje.values()),
+                                    stop_event=stop_event,
+                                )
+                                if not pg_res or isinstance(pg_res, str):
+                                    msg_w = f"Falha ao abrir {sis_outro.upper()} {uf_outro} {grau_r}ºG no Whom ({pg_res or 'sem retorno'})"
+                                    if not ultimo_erro_rec or str(pg_res) != "STATUS_SEM_TRIBUNAL":
+                                        ultimo_erro_rec = msg_w
+                                    continue
+                                pg_rec = pg_res
+                                cache_pje[(sis_outro, uf_outro, grau_r)] = pg_rec
+
+                            res_ext = {"ultima_data_word": data_corte.strftime("%d/%m/%Y")}
+                            executou_rec = svc.tentar_consulta_por_receita(
+                                pg_rec,
+                                sis_outro,
+                                uf_outro,
+                                grau_r,
+                                it["numero_processo"],
+                                proc_info={"_sistema": sis_outro.upper(), "ultima_data": data_corte.strftime("%d/%m/%Y")},
+                                cliente=it["cliente"],
+                                gravar_se_ausente=False,
+                                aguardar_2fa_cb=aguardar_retomada_cb,
+                                retomar_event=retomar_event,
+                                stop_event=stop_event,
+                                resultado_extracao=res_ext,
+                                xpath_download_pdf=svc.XPATH_DOWNLOAD_PDF_EPROC if sis_outro == "eproc" else None,
+                                pasta_download_pdf=svc.PASTA_PDFS,
+                            )
+                            if not executou_rec or res_ext.get("sem_processo"):
+                                continue
+
+                            if res_ext.get("erro_detalhe") and not res_ext.get("pdfs"):
+                                ultimo_erro_rec = str(res_ext["erro_detalhe"])
+                                continue
+
+                            algum_grau_rec_ok = True
+                            for p_item in (res_ext.get("pdfs") or []):
+                                dt_str_p = str(p_item.get("data") or "").strip()
+                                dt_m = _parse_data_br(dt_str_p)
+                                txt_m = str(p_item.get("texto_resumo") or "").strip()
+                                if not txt_m and p_item.get("paginas_resumo"):
+                                    txt_m = " | ".join(
+                                        str(pg_inf.get("resumo") or "").strip()
+                                        for pg_inf in (p_item.get("paginas_resumo") or [])
+                                        if str(pg_inf.get("resumo") or "").strip()
+                                    )
+                                if not txt_m:
+                                    continue
+                                if not ultimo_resumo_antigo:
+                                    ultimo_resumo_antigo = txt_m
+                                    ultima_dt_antiga = dt_str_p
+                                if it.get("grupo_aba") == "RJ e FL" or (dt_m is not None and dt_m >= data_corte):
+                                    reg["movs_recentes"].append({
+                                        "data": dt_str_p or hoje.strftime("%d/%m/%Y"),
+                                        "texto": txt_m,
+                                    })
+                            if reg["movs_recentes"]:
+                                reg["ultima_data"] = reg["movs_recentes"][0]["data"]
+                                reg["ultima_mov"] = reg["movs_recentes"][0]["texto"]
+                                break
+                            if ultimo_resumo_antigo or res_ext.get("iguais") or res_ext.get("sem_novas_movimentacoes") or res_ext.get("sem_mais_movimentacao"):
+                                if not reg["ultima_mov"]:
+                                    reg["ultima_data"] = ultima_dt_antiga or reg["ultima_data"]
+                                    reg["ultima_mov"] = ultimo_resumo_antigo or f"Consulta direta realizada ({sis_outro.upper()} {uf_outro} {grau_r}ºG)."
+                                break
+
+                        if algum_grau_rec_ok:
+                            reg["erro"] = ""
+                        elif not reg["ultima_mov"]:
+                            if ultimo_erro_rec:
+                                reg["erro"] = ultimo_erro_rec
+                            elif not tem_receita_algum_grau:
+                                reg["erro"] = f"Sistema {sis_outro.upper()} {uf_outro} sem receita configurada para consulta dos últimos {dias_janela} dias."
+                            else:
+                                reg["erro"] = f"Processo não localizado na consulta {sis_outro.upper()} {uf_outro}."
                 except Exception as e_it:
                     if wd_ext.disparado:
                         reg["erro"] = (
