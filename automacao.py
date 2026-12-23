@@ -6,19 +6,24 @@ Edge: msedge.exe --remote-debugging-port=9222
 """
 
 import base64
+import hashlib
 import io
 import json
 import logging
 import os
 import re
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 import shutil
 import tempfile
 import traceback
 import unicodedata
 import urllib.parse
+import urllib.request
 import functools
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -2687,6 +2692,515 @@ def _ajustar_tela_antes_do_print(page) -> None:
         pass
 
 
+TIMEOUT_MAX_PROCESSO_SEG = 60.0
+_WATCHDOG_LOCK = threading.Lock()
+_WATCHDOG_ATUAL = None
+_CONTADOR_PAUSA_HUMANA = 0
+
+
+def definir_pausa_humana_watchdog(ativo: bool):
+    """Pausa ou retoma o cronômetro do watchdog enquanto houver intervenção humana."""
+    global _CONTADOR_PAUSA_HUMANA
+    with _WATCHDOG_LOCK:
+        if ativo:
+            _CONTADOR_PAUSA_HUMANA += 1
+        else:
+            _CONTADOR_PAUSA_HUMANA = max(0, _CONTADOR_PAUSA_HUMANA - 1)
+
+
+class _PausaWatchdogContext:
+    def __enter__(self):
+        definir_pausa_humana_watchdog(True)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        definir_pausa_humana_watchdog(False)
+        return False
+
+
+def pausar_watchdog_humano():
+    """Context manager para suspender o watchdog de 60s durante popups/esperas humanas."""
+    return _PausaWatchdogContext()
+
+
+def watchdog_ativo_expirou() -> bool:
+    """Retorna True se o watchdog do processo em execução já tiver estourado o limite."""
+    wd = _WATCHDOG_ATUAL
+    return bool(wd is not None and getattr(wd, "disparado", False))
+
+
+def estender_limite_watchdog_atual(segundos_extras: float):
+    """Concede tempo extra ao processo atual quando o operador opta por aguardar tribunal lento."""
+    wd = _WATCHDOG_ATUAL
+    if wd is not None and not getattr(wd, "disparado", False):
+        try:
+            wd.estender_limite(segundos_extras)
+        except Exception:
+            pass
+
+
+def _cdp_ws_call(ws_url: str, method: str, params: dict = None, timeout_seg: float = 2.0) -> dict:
+    """Executa comando CDP via WebSocket em stdlib pura com timeout curto (nunca trava o watchdog)."""
+    if not ws_url:
+        return {"_erro_cdp": "ws_url vazia"}
+    sock = None
+    try:
+        u = urllib.parse.urlparse(ws_url)
+        host = u.hostname or "127.0.0.1"
+        port = u.port or 9222
+        path = u.path or "/"
+        if u.query:
+            path = f"{path}?{u.query}"
+
+        sock = socket.create_connection((host, port), timeout=timeout_seg)
+        sock.settimeout(timeout_seg)
+
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(handshake.encode("ascii"))
+
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return {"_erro_cdp": "handshake EOF"}
+            buf += chunk
+        hdr_end = buf.index(b"\r\n\r\n") + 4
+        if b"101" not in buf[:hdr_end].split(b"\r\n")[0]:
+            return {"_erro_cdp": "handshake recusado"}
+        rest = buf[hdr_end:]
+
+        payload = json.dumps({"id": 1, "method": method, "params": params or {}}).encode("utf-8")
+        mask = os.urandom(4)
+        hdr = bytearray([0x81])
+        plen = len(payload)
+        if plen < 126:
+            hdr.append(0x80 | plen)
+        elif plen < 65536:
+            hdr.append(0x80 | 126)
+            hdr.extend(struct.pack("!H", plen))
+        else:
+            hdr.append(0x80 | 127)
+            hdr.extend(struct.pack("!Q", plen))
+        hdr.extend(mask)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        sock.sendall(bytes(hdr) + masked)
+
+        def _recv_exact(n: int) -> bytes:
+            nonlocal rest
+            while len(rest) < n:
+                more = sock.recv(max(4096, n - len(rest)))
+                if not more:
+                    raise EOFError("WebSocket EOF")
+                rest += more
+            out = rest[:n]
+            rest = rest[n:]
+            return out
+
+        msg_buf = bytearray()
+        while True:
+            b1, b2 = _recv_exact(2)
+            fin = (b1 & 0x80) != 0
+            opcode = b1 & 0x0F
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", _recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", _recv_exact(8))[0]
+            if b2 & 0x80:
+                _ = _recv_exact(4)
+            data = _recv_exact(length) if length else b""
+            if opcode == 0x8:
+                return {"_erro_cdp": "websocket closed"}
+            if opcode in (0x9, 0xA):
+                continue
+            msg_buf.extend(data)
+            if fin:
+                try:
+                    msg = json.loads(msg_buf.decode("utf-8", errors="ignore"))
+                except Exception:
+                    msg_buf.clear()
+                    continue
+                msg_buf.clear()
+                if msg.get("id") == 1:
+                    if msg.get("error"):
+                        return {"_erro_cdp": str(msg["error"])}
+                    return msg.get("result") or {}
+    except Exception as e_ws:
+        return {"_erro_cdp": str(e_ws)}
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def _coletar_diagnostico_e_destravar_edge(
+    porta_cdp: int = 9222,
+    info_proc: dict = None,
+    timeout_cdp: float = 2.0,
+) -> dict:
+    """
+    Coleta estado completo das abas do Edge via CDP (URL, título, texto, iframes, modais e print PNG)
+    ANTES de fechar as abas judiciais para destravar o Playwright imediatamente.
+    """
+    diag = {
+        "abas_abertas": [],
+        "diagnostico_abas": [],
+        "prints_bytes": {},
+        "abas_fechadas": [],
+        "url_principal": "",
+        "titulo_principal": "",
+        "texto_tela_principal": "",
+        "resumo_texto": "",
+        "erro_coleta": "",
+    }
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{porta_cdp}/json/list", timeout=timeout_cdp) as resp:
+            targets = json.loads(resp.read().decode("utf-8", errors="ignore")) or []
+    except Exception as e_list:
+        diag["erro_coleta"] = f"Falha ao listar abas CDP ({porta_cdp}): {e_list}"
+        diag["resumo_texto"] = diag["erro_coleta"]
+        return diag
+
+    abas_page = []
+    abas_sistema = []
+    abas_em_branco = []
+    abas_judiciais = []
+
+    for tgt in targets:
+        url_t = str(tgt.get("url") or "")
+        tipo_t = str(tgt.get("type") or "")
+        titulo_t = str(tgt.get("title") or "")
+        diag["abas_abertas"].append({
+            "id": tgt.get("id") or "",
+            "type": tipo_t,
+            "title": titulo_t[:120],
+            "url": url_t[:260],
+        })
+        if tipo_t != "page":
+            continue
+        abas_page.append(tgt)
+        low_u = url_t.strip().lower()
+        eh_sistema = (
+            low_u.startswith("edge://")
+            or low_u.startswith("chrome://")
+            or low_u.startswith("chrome-extension://")
+            or low_u.startswith("devtools://")
+        )
+        if eh_sistema:
+            abas_sistema.append(tgt)
+        elif low_u in ("", "about:blank"):
+            abas_em_branco.append(tgt)
+        else:
+            abas_judiciais.append(tgt)
+
+    abas_para_diagnosticar = abas_judiciais if abas_judiciais else abas_em_branco
+    js_probe = r"""(() => {
+        try {
+            const iframes = Array.from(document.querySelectorAll('iframe, embed, object')).slice(0, 15).map(el => ({
+                tag: el.tagName,
+                id: el.id || '',
+                name: el.name || '',
+                src: (el.getAttribute('src') || el.getAttribute('data') || '').slice(0, 180),
+            }));
+            const modais = Array.from(document.querySelectorAll('[role="dialog"], .modal.in, .modal.show, .ui-dialog, .rich-modalpanel, .swal2-container'))
+                .filter(el => {
+                    const st = window.getComputedStyle(el);
+                    return st && st.display !== 'none' && st.visibility !== 'hidden' && el.offsetWidth > 0 && el.offsetHeight > 0;
+                })
+                .slice(0, 8)
+                .map(el => (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 220));
+            const txt = document.body ? (document.body.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 2000) : '';
+            return {
+                url: location.href || '',
+                title: document.title || '',
+                readyState: document.readyState || '',
+                texto: txt,
+                iframes: iframes,
+                modais: modais,
+                htmlLen: document.documentElement ? document.documentElement.innerHTML.length : 0,
+            };
+        } catch (err) {
+            return {erroJs: String(err), url: String(location.href || ''), title: String(document.title || '')};
+        }
+    })()"""
+
+    for idx_aba, tgt in enumerate(abas_para_diagnosticar[:6], 1):
+        ws_url = tgt.get("webSocketDebuggerUrl") or ""
+        info_aba = {
+            "id": tgt.get("id") or "",
+            "url": str(tgt.get("url") or ""),
+            "titulo": str(tgt.get("title") or ""),
+            "readyState": "",
+            "texto": "",
+            "iframes": [],
+            "modais": [],
+            "erro_cdp": "",
+        }
+        if ws_url:
+            res_ev = _cdp_ws_call(
+                ws_url,
+                "Runtime.evaluate",
+                {"expression": js_probe, "returnByValue": True},
+                timeout_seg=timeout_cdp,
+            )
+            if res_ev.get("_erro_cdp"):
+                info_aba["erro_cdp"] = res_ev["_erro_cdp"]
+            else:
+                val = ((res_ev.get("result") or {}).get("value")) or {}
+                if isinstance(val, dict):
+                    info_aba["url"] = str(val.get("url") or info_aba["url"])
+                    info_aba["titulo"] = str(val.get("title") or info_aba["titulo"])
+                    info_aba["readyState"] = str(val.get("readyState") or "")
+                    info_aba["texto"] = str(val.get("texto") or "")
+                    info_aba["iframes"] = val.get("iframes") or []
+                    info_aba["modais"] = val.get("modais") or []
+
+            res_shot = _cdp_ws_call(
+                ws_url,
+                "Page.captureScreenshot",
+                {"format": "png"},
+                timeout_seg=timeout_cdp,
+            )
+            b64_png = res_shot.get("data") if isinstance(res_shot, dict) else None
+            if b64_png:
+                try:
+                    diag["prints_bytes"][f"aba{idx_aba}"] = {
+                        "url": info_aba["url"],
+                        "bytes": base64.b64decode(b64_png),
+                    }
+                except Exception:
+                    pass
+
+        diag["diagnostico_abas"].append(info_aba)
+        if not diag["url_principal"] and info_aba["url"]:
+            diag["url_principal"] = info_aba["url"]
+            diag["titulo_principal"] = info_aba["titulo"]
+            diag["texto_tela_principal"] = info_aba["texto"]
+
+    if not diag["url_principal"] and abas_para_diagnosticar:
+        diag["url_principal"] = str(abas_para_diagnosticar[0].get("url") or "")
+        diag["titulo_principal"] = str(abas_para_diagnosticar[0].get("title") or "")
+
+    # Garante pelo menos uma aba segura aberta (nova guia/about:blank) para o Edge 9222 nunca fechar sozinho
+    tem_newtab_ou_sistema_visivel = any(
+        "newtab" in str(t.get("url") or "").lower() for t in abas_sistema
+    )
+    alvos_fechar = abas_judiciais if abas_judiciais else abas_em_branco
+    if alvos_fechar and (not tem_newtab_ou_sistema_visivel and (abas_judiciais or not abas_em_branco or len(alvos_fechar) == len(abas_em_branco))):
+        try:
+            req_new = urllib.request.Request(
+                f"http://127.0.0.1:{porta_cdp}/json/new?about:blank",
+                method="PUT",
+            )
+            with urllib.request.urlopen(req_new, timeout=timeout_cdp):
+                pass
+        except Exception:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{porta_cdp}/json/new?about:blank", timeout=timeout_cdp):
+                    pass
+            except Exception:
+                pass
+
+    # Fecha abas judiciais (ou em branco presas, nunca chrome-extension/edge://) via CDP para desbloquear o Playwright
+    for tgt in alvos_fechar:
+        tid = tgt.get("id")
+        if not tid:
+            continue
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{porta_cdp}/json/close/{tid}", timeout=timeout_cdp):
+                diag["abas_fechadas"].append({"id": tid, "url": str(tgt.get("url") or "")[:200]})
+        except Exception:
+            pass
+
+    linhas_resumo = [
+        f"Total de targets no Edge: {len(diag['abas_abertas'])} | Abas judiciais diagnosticadas: {len(diag['diagnostico_abas'])} | Fechadas para destravar: {len(diag['abas_fechadas'])}"
+    ]
+    for i_ab, ab in enumerate(diag["diagnostico_abas"], 1):
+        linhas_resumo.append(
+            f"[Aba {i_ab}] URL={ab['url']} | Título={ab['titulo']!r} | readyState={ab['readyState'] or '?'}"
+        )
+        if ab["erro_cdp"]:
+            linhas_resumo.append(f"  CDP Aviso: {ab['erro_cdp']}")
+        if ab["modais"]:
+            linhas_resumo.append(f"  Modais visíveis: {ab['modais']}")
+        if ab["iframes"]:
+            linhas_resumo.append(f"  Iframes/Embeds ({len(ab['iframes'])}): {ab['iframes'][:5]}")
+        if ab["texto"]:
+            linhas_resumo.append(f"  Texto tela: {ab['texto'][:500]}")
+    diag["resumo_texto"] = "\n".join(linhas_resumo)
+    return diag
+
+
+class WatchdogProcesso:
+    """
+    Monitora em segundo plano o tempo ativo de cada processo (padrão 60s).
+    Ao estourar, coleta diagnóstico completo do Edge via CDP e fecha a aba travada
+    para destravar o Playwright e avançar automaticamente para o próximo processo.
+    """
+
+    def __init__(
+        self,
+        limite_seg: float = TIMEOUT_MAX_PROCESSO_SEG,
+        stop_event=None,
+        pause_event=None,
+        porta_cdp: int = 9222,
+        info_proc: dict = None,
+    ):
+        self.limite_seg = float(limite_seg)
+        self.stop_event = stop_event
+        self.pause_event = pause_event
+        self.porta_cdp = int(porta_cdp)
+        self.info_proc = dict(info_proc or {})
+        self.disparado = False
+        self.tempo_ativo_disparo = 0.0
+        self.diagnostico = {}
+        self._tempo_ativo = 0.0
+        self._stop_wd = threading.Event()
+        self._thread = None
+        self._lock = threading.Lock()
+        self._anterior_watchdog = None
+
+    def estender_limite(self, segundos_extras: float):
+        with self._lock:
+            self.limite_seg += float(segundos_extras or 0.0)
+
+    def _esta_pausado(self) -> bool:
+        if self.pause_event is not None and self.pause_event.is_set():
+            return True
+        with _WATCHDOG_LOCK:
+            return _CONTADOR_PAUSA_HUMANA > 0
+
+    def _monitorar(self):
+        ultimo = time.monotonic()
+        while not self._stop_wd.wait(0.25):
+            if self.stop_event is not None and self.stop_event.is_set():
+                return
+            agora = time.monotonic()
+            dt = max(0.0, agora - ultimo)
+            ultimo = agora
+            if self._esta_pausado():
+                continue
+            with self._lock:
+                self._tempo_ativo += dt
+                expirou = self._tempo_ativo >= self.limite_seg
+                tempo_atual = self._tempo_ativo
+                limite_atual = self.limite_seg
+            if expirou:
+                self.disparado = True
+                self.tempo_ativo_disparo = tempo_atual
+                sis = str(self.info_proc.get("sistema") or "-").upper()
+                uf = str(self.info_proc.get("uf") or "-").upper()
+                num = str(self.info_proc.get("numero_processo") or "-")
+                print(
+                    f"\n  [WATCHDOG {limite_atual:.0f}s] Processo travado ({tempo_atual:.1f}s ativos) "
+                    f"em {sis} {uf} | {num}. Coletando dados do navegador e pulando para o próximo..."
+                )
+                self.diagnostico = _coletar_diagnostico_e_destravar_edge(
+                    porta_cdp=self.porta_cdp,
+                    info_proc=self.info_proc,
+                )
+                return
+
+    def __enter__(self):
+        global _WATCHDOG_ATUAL
+        with _WATCHDOG_LOCK:
+            self._anterior_watchdog = _WATCHDOG_ATUAL
+            _WATCHDOG_ATUAL = self
+        self._thread = threading.Thread(
+            target=self._monitorar,
+            name="WatchdogProcesso60s",
+            daemon=True,
+        )
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        global _WATCHDOG_ATUAL
+        self._stop_wd.set()
+        if self._thread is not None and self._thread.is_alive():
+            try:
+                self._thread.join(timeout=1.5)
+            except Exception:
+                pass
+        with _WATCHDOG_LOCK:
+            if _WATCHDOG_ATUAL is self:
+                _WATCHDOG_ATUAL = self._anterior_watchdog
+        return False
+
+
+def registrar_timeout_processo_watchdog(
+    sistema: str,
+    uf: str,
+    grau: str,
+    numero_processo: str,
+    cliente: str,
+    tempo_seg: float,
+    diag: dict,
+    fluxo: str = None,
+) -> dict:
+    """Salva txt + prints PNG em relatorios_erros/08_timeout_travamento/ com todo o diagnóstico CDP."""
+    diag = diag or {}
+    url_p = str(diag.get("url_principal") or "(indisponível)")
+    tit_p = str(diag.get("titulo_principal") or "(indisponível)")
+    txt_p = str(diag.get("texto_tela_principal") or "")
+    motivo = (
+        f"Processo travou e excedeu o limite de {TIMEOUT_MAX_PROCESSO_SEG:.0f}s "
+        f"(ativo por {float(tempo_seg or TIMEOUT_MAX_PROCESSO_SEG):.1f}s). "
+        f"URL: {url_p}"
+    )
+    detalhes = [
+        f"Tempo ativo até disparo: {float(tempo_seg or 0.0):.1f}s",
+        f"URL principal: {url_p}",
+        f"Título principal: {tit_p}",
+    ]
+    if diag.get("erro_coleta"):
+        detalhes.append(f"Aviso coleta CDP: {diag['erro_coleta']}")
+    for t_ab in (diag.get("abas_abertas") or []):
+        detalhes.append(
+            f"Target aberto [{t_ab.get('type')}]: {t_ab.get('url')} | {t_ab.get('title')}"
+        )
+    for i_ab, info_ab in enumerate(diag.get("diagnostico_abas") or [], 1):
+        detalhes.append(
+            f"Aba judicial {i_ab}: URL={info_ab.get('url')} | Título={info_ab.get('titulo')!r} | readyState={info_ab.get('readyState')}"
+        )
+        if info_ab.get("modais"):
+            detalhes.append(f"  Modais visíveis: {info_ab.get('modais')}")
+        if info_ab.get("iframes"):
+            detalhes.append(f"  Iframes/Embeds: {info_ab.get('iframes')}")
+        if info_ab.get("texto"):
+            detalhes.append(f"  Texto visível na tela:\n{info_ab.get('texto')}")
+    for ab_f in (diag.get("abas_fechadas") or []):
+        detalhes.append(f"Aba fechada p/ destravar: {ab_f.get('url')} (id={ab_f.get('id')})")
+
+    ev = registrar_falha_localizacao_extracao(
+        sistema=sistema,
+        estado=uf,
+        grau=grau or "1/2",
+        numero_processo=numero_processo,
+        cliente=cliente,
+        motivo=motivo,
+        page=None,
+        fluxo=fluxo,
+        detalhes=detalhes,
+        tipo_erro="08_timeout_travamento",
+        prints_por_grau=diag.get("prints_bytes") or None,
+    )
+    ev["url"] = url_p
+    ev["texto_tela"] = txt_p[:400]
+    ev["motivo"] = motivo
+    return ev
+
+
 def registrar_falha_localizacao_extracao(
     sistema: str, estado: str, grau: str, numero_processo: str, cliente: str, motivo: str, page=None,
     fluxo: str = None, detalhes: list = None, tipo_erro: str = None, prints_por_grau: dict = None,
@@ -3599,6 +4113,8 @@ def acessar_portal_whom(
                     )
                     return _StatusWhom("STATUS_PULAR_TRIBUNAL")
 
+            if watchdog_ativo_expirou():
+                raise RuntimeError("TIMEOUT_PROCESSO_60S")
             time.sleep(0.5)
 
         if tentar_novamente_auth:
@@ -7187,6 +7703,7 @@ def gerar_relatorio_diario_execucao(
     total_processos: int = 0,
     inicio_execucao: datetime = None,
     processos_validacao: list = None,
+    processos_travados: list = None,
 ) -> str:
     nome_pasta_rel = "relatorios_execucao (TESTE)" if AMBIENTE_TESTE else "relatorios_execucao"
     pasta_rel = os.path.join(os.path.dirname(os.path.abspath(__file__)), nome_pasta_rel)
@@ -7355,6 +7872,33 @@ def gerar_relatorio_diario_execucao(
     else:
         linhas.append("  Nenhuma anotacao ou falha detalhada registrada.")
 
+    processos_travados = processos_travados or []
+    linhas.extend(["", f"--- PROCESSOS QUE TRAVARAM (LIMITE DE {TIMEOUT_MAX_PROCESSO_SEG:.0f}s EXCEDIDO) ---"])
+    if processos_travados:
+        for idx_t, trav in enumerate(processos_travados, 1):
+            linhas.append(
+                f"  {idx_t:02d}. [{trav.get('sistema', '-')}/{trav.get('uf', '-')} {trav.get('grau', '-')}ºG] "
+                f"Cliente: {trav.get('cliente', '-')} | Processo: {trav.get('numero_processo', '-')} | "
+                f"Tempo ativo: {trav.get('tempo_seg', 60):.1f}s"
+            )
+            if trav.get("url"):
+                linhas.append(f"      URL: {trav['url']}")
+            if trav.get("titulo"):
+                linhas.append(f"      Título: {trav['titulo']}")
+            for i_ab, ab in enumerate(trav.get("diagnostico_abas") or [], 1):
+                if ab.get("modais"):
+                    linhas.append(f"      Aba {i_ab} modais: {ab['modais']}")
+                if ab.get("iframes"):
+                    linhas.append(f"      Aba {i_ab} iframes: {len(ab['iframes'])} ({[f.get('src') or f.get('id') for f in ab['iframes'][:3]]})")
+            if trav.get("texto_tela"):
+                linhas.append(f"      Tela: {trav['texto_tela'][:300]}")
+            if trav.get("evidencia_txt"):
+                linhas.append(f"      Diagnóstico TXT: {trav['evidencia_txt']}")
+            if trav.get("evidencia_print"):
+                linhas.append(f"      Print PNG: {trav['evidencia_print']}")
+    else:
+        linhas.append("  Nenhum processo excedeu o limite de 60s nesta execucao.")
+
     linhas.append("=" * 84)
 
     texto_relatorio = "\n".join(linhas)
@@ -7418,6 +7962,21 @@ def gerar_relatorio_diario_execucao(
                 linhas_log_erros.append(f"  Arq. TXT  : {err['evidencia_txt']}")
             if err.get("evidencia_print"):
                 linhas_log_erros.append(f"  Arq. Print: {err['evidencia_print']}")
+
+        linhas_log_erros.extend(["", f"--- PROCESSOS QUE TRAVARAM (LIMITE DE {TIMEOUT_MAX_PROCESSO_SEG:.0f}s EXCEDIDO) ---"])
+        if processos_travados:
+            for idx_t, trav in enumerate(processos_travados, 1):
+                linhas_log_erros.append(
+                    f"  {idx_t:02d}. [{trav.get('sistema', '-')}/{trav.get('uf', '-')}] "
+                    f"Proc: {trav.get('numero_processo', '-')} | Cliente: {trav.get('cliente', '-')} | "
+                    f"{trav.get('tempo_seg', 60):.1f}s | URL: {trav.get('url') or '-'}"
+                )
+                if trav.get("evidencia_txt"):
+                    linhas_log_erros.append(f"      TXT: {trav['evidencia_txt']}")
+                if trav.get("evidencia_print"):
+                    linhas_log_erros.append(f"      PNG: {trav['evidencia_print']}")
+        else:
+            linhas_log_erros.append("  Nenhum processo travado.")
 
         with open(caminho_txt_erros, "w", encoding="utf-8") as f:
             f.write("\n".join(linhas_log_erros) + "\n")
@@ -8584,6 +9143,7 @@ def _executar_esteira_com_gui(
             cache_sem_2grau = _carregar_cache_sem_2grau()
             cache_sem_2grau_sujo = False
             bloco_paginas_atual = None
+            processos_travados = []
             contador_sucessos_tempo_real = 0
             contador_erros_tempo_real = 0
             _notificar_contadores(0, 0)
@@ -8617,6 +9177,15 @@ def _executar_esteira_com_gui(
                 uf = tarefa["uf"]
                 sistema = tarefa["sistema"]
                 ctrl_cli = controle_clientes[empresa]
+
+                try:
+                    if not browser.is_connected():
+                        cache_paginas_pje.clear()
+                        cache_urls_inicio_pagina.clear()
+                        browser = _conectar_edge_cdp(p)
+                        context = browser.contexts[0]
+                except Exception as _e_reconn:
+                    print(f"  [AVISO WATCHDOG] Falha ao reconectar ao Edge: {_e_reconn}")
 
                 # Item 3: ao trocar de sistema/UF, encerra as páginas do bloco anterior.
                 chave_bloco_paginas = (sistema, uf)
@@ -8730,6 +9299,19 @@ def _executar_esteira_com_gui(
                     empresa=empresa,
                 )
                 tribunal_ausente_whom = False
+                wd_proc = WatchdogProcesso(
+                    limite_seg=TIMEOUT_MAX_PROCESSO_SEG,
+                    stop_event=stop_event,
+                    pause_event=pause_event,
+                    info_proc={
+                        "sistema": sistema,
+                        "uf": uf,
+                        "numero_processo": num_proc,
+                        "cliente": empresa,
+                        "modulo": modulo,
+                    },
+                )
+                wd_proc.__enter__()
                 while True:
                     if stop_event and stop_event.is_set():
                         interrompido = True
@@ -10211,6 +10793,12 @@ def _executar_esteira_com_gui(
                     except Exception as e_proc:
                         traceback_completo = traceback.format_exc()
                         tb_curto = traceback_completo.splitlines()[-1] if traceback_completo else str(e_proc)
+                        if wd_proc.disparado:
+                            print(
+                                f"  [WATCHDOG 60s - PULANDO] {sistema.upper()} {uf} | "
+                                f"{num_proc}: limite de {TIMEOUT_MAX_PROCESSO_SEG:.0f}s excedido; avançando para o próximo."
+                            )
+                            break
                         # Tratar TargetClosedError separadamente para não parar a esteira inteira
                         is_target_closed = (
                             "TargetClosedError" in str(e_proc)
@@ -10221,6 +10809,8 @@ def _executar_esteira_com_gui(
                                 f"  [AVISO E-TEIRA] {sistema.upper()} {uf} | {num_proc}: "
                                 "página fechada durante operação; processo marcado para reprocessamento e esteira continua."
                             )
+                            cache_paginas_pje.clear()
+                            cache_urls_inicio_pagina.clear()
                             ctrl_cli["teve_erro"] = True
                             erros_por_tribunal[f"{sistema.upper()} {uf}"] += 1
                             erros_detalhados.append({
@@ -10229,12 +10819,27 @@ def _executar_esteira_com_gui(
                                 "grau": "1/2",
                                 "cliente": empresa,
                                 "numero_processo": num_proc,
-                                "motivo": f"Página fechada durante operação; registrada para reprocessamento no checkpoint.",
+                                "motivo": "Página fechada durante operação; registrada para reprocessamento no checkpoint.",
                                 "detalhe": traceback_completo,
                                 "acao_humana": "Processo marcado para reprocessamento; esteira continua",
                                 "tipo_erro": "TARGET_CLOSED",
                             })
-                            # Não interrompe a esteira; apenas avança para o próximo processo
+                            try:
+                                for chave_pendente in carregar_checkpoint(data_hoje_formatada):
+                                    if _checkpoint_corresponde(
+                                        chave_pendente, "INDISPONIVEL", empresa, sistema, uf, num_proc
+                                    ):
+                                        remover_checkpoint(chave_pendente, data_hoje_formatada)
+                                salvar_checkpoint(
+                                    _checkpoint_processo(
+                                        "INDISPONIVEL", empresa, sistema, uf, num_proc,
+                                        "TARGET_CLOSED", "1/2",
+                                    ),
+                                    data_hoje_formatada,
+                                )
+                            except Exception:
+                                pass
+                            break
                         else:
                             print(
                                 f"  [ERRO PROCESSO - PULANDO] {sistema.upper()} {uf} | "
@@ -10269,6 +10874,57 @@ def _executar_esteira_com_gui(
                             except Exception as erro_checkpoint:
                                 logger.error(f"  [ERRO FATAL] Não foi possível salvar o checkpoint: {erro_checkpoint}")
                             break
+
+                wd_proc.__exit__(None, None, None)
+                if wd_proc.disparado and not interrompido:
+                    ctrl_cli["teve_erro"] = True
+                    cache_paginas_pje.clear()
+                    cache_urls_inicio_pagina.clear()
+                    diag_wd = getattr(wd_proc, "diagnostico", None) or {}
+                    erros_por_tribunal[f"{sistema.upper()} {uf}"] += 1
+                    ev_wd = registrar_timeout_processo_watchdog(
+                        sistema=sistema,
+                        uf=uf,
+                        grau="1/2",
+                        numero_processo=num_proc,
+                        cliente=empresa,
+                        tempo_seg=wd_proc.tempo_ativo_disparo,
+                        diag=diag_wd,
+                        fluxo=modulo,
+                    )
+                    reg_trav = {
+                        "sistema": sistema.upper(),
+                        "uf": uf.upper(),
+                        "grau": "1/2",
+                        "cliente": empresa,
+                        "numero_processo": num_proc,
+                        "tempo_seg": round(float(wd_proc.tempo_ativo_disparo or TIMEOUT_MAX_PROCESSO_SEG), 1),
+                        "url": ev_wd.get("url") or "",
+                        "titulo": (diag_wd.get("titulo_principal") or ""),
+                        "texto_tela": ev_wd.get("texto_tela") or "",
+                        "abas_abertas": diag_wd.get("abas_abertas") or [],
+                        "diagnostico_abas": diag_wd.get("diagnostico_abas") or [],
+                        "abas_fechadas": diag_wd.get("abas_fechadas") or [],
+                        "evidencia_txt": ev_wd.get("txt") or "",
+                        "evidencia_print": ev_wd.get("png") or "",
+                        "motivo": ev_wd.get("motivo") or f"Timeout watchdog ({TIMEOUT_MAX_PROCESSO_SEG:.0f}s).",
+                    }
+                    processos_travados.append(reg_trav)
+                    erros_detalhados.append({
+                        "sistema": sistema.upper(),
+                        "uf": uf.upper(),
+                        "grau": "1/2",
+                        "cliente": empresa,
+                        "numero_processo": num_proc,
+                        "motivo": reg_trav["motivo"],
+                        "detalhe": diag_wd.get("resumo_texto") or "",
+                        "acao_humana": "Processo travou (>60s), diagnóstico coletado e avançado automaticamente",
+                        "url": reg_trav["url"],
+                        "texto_tela": reg_trav["texto_tela"],
+                        "evidencia_txt": reg_trav["evidencia_txt"],
+                        "evidencia_print": reg_trav["evidencia_print"],
+                        "tipo_erro": "08_timeout_travamento",
+                    })
 
                 if (
                     AMBIENTE_TESTE
@@ -10404,6 +11060,7 @@ def _executar_esteira_com_gui(
             total_processos=total_tarefas,
             inicio_execucao=inicio_execucao,
             processos_validacao=processos_validacao,
+            processos_travados=processos_travados,
         )
         if not AMBIENTE_TESTE and str(modulo or "").strip().upper() in ("RJ", "FL"):
             try:
@@ -10484,6 +11141,7 @@ def _executar_esteira_com_gui(
             "indisponiveis_vermelho": indisponiveis_vermelho,
             "clientes_analisados": list(registro_clientes_geral.values()),
             "erros_detalhados": erros_detalhados,
+            "processos_travados": processos_travados,
             "revisoes_sem_manifestacao": revisoes_sem_manifestacao,
             "resumo_executivo_ia": resumo_executivo_ia,
             "caminho_relatorio": obter_pasta_relatorios_execucao(modulo=modulo),

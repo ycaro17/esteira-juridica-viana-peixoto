@@ -1202,6 +1202,8 @@ def _aguardar_resultados_pje(
         }
 
     while time.time() < fim_busca:
+        if getattr(_svc(), "watchdog_ativo_expirou", lambda: False)():
+            raise RuntimeError("TIMEOUT_PROCESSO_60S")
         if solver_ba is not None and solver_ba.iframe_presente(page):
             if tentativas_solver_ba >= MAX_TENTATIVAS_SOLVER_BA:
                 anotar("CAPTCHA Tencent (BA) persistiu após as tentativas do solver automático.")
@@ -2406,6 +2408,8 @@ def _imprimir_e_ler_movimentacao_pje(
         parou_por_inatividade = False
         checou_modal_meio = False
         while time.time() < fim_evento:
+            if getattr(_svc(), "watchdog_ativo_expirou", lambda: False)():
+                raise RuntimeError("TIMEOUT_PROCESSO_60S")
             if not checou_modal_meio and (time.time() - inicio_evento) >= 4.0:
                 checou_modal_meio = True
                 fechar_modal_certificado_pje(aba_detalhes, timeout_seg=0.4)
@@ -2451,6 +2455,8 @@ def _imprimir_e_ler_movimentacao_pje(
             ):
                 fim_carencia = time.time() + 8
                 while time.time() < fim_carencia:
+                    if getattr(_svc(), "watchdog_ativo_expirou", lambda: False)():
+                        raise RuntimeError("TIMEOUT_PROCESSO_60S")
                     if eventos["download"] is not None or respostas_pdf:
                         break
                     try:
@@ -3513,6 +3519,8 @@ def consultar_processo_pje(
         inicio_troca = time.time()
         tentou_js_click = False
         while time.time() < fim_troca:
+            if getattr(_svc(), "watchdog_ativo_expirou", lambda: False)():
+                raise RuntimeError("TIMEOUT_PROCESSO_60S")
             assinatura_atual = _assinatura_painel_lateral(pagina)
             if assinatura_atual != assinatura_antes and any(assinatura_atual):
                 return True
@@ -3723,6 +3731,8 @@ def consultar_processo_pje(
         return any(t in combinado for t in termos_anexo_ignorar)
 
     for mov in movimentacoes_novas:
+        if getattr(_svc(), "watchdog_ativo_expirou", lambda: False)():
+            raise RuntimeError("TIMEOUT_PROCESSO_60S")
         id_mov = str(mov.get("id") or "").strip()
         desc_mov = mov.get("descricao") or ""
         if not id_mov or id_mov == digitos[:len(id_mov)]:

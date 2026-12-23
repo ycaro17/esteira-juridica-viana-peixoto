@@ -2134,6 +2134,10 @@ class AppEsteiraJuridica:
         return resultado["pular"]
 
     def _cb_aguardar_retomada_2fa(self, mensagem: str):
+        if not getattr(self, "_pausa_wd_2fa_ativa", False):
+            self._pausa_wd_2fa_ativa = True
+            automacao.definir_pausa_humana_watchdog(True)
+
         def _habilitar():
             self.var_status_geral.set(f"AGUARDANDO 2FA/CAPTCHA: {mensagem}")
             self.btn_retomar_2fa.configure(state=tk.NORMAL)
@@ -2249,7 +2253,8 @@ class AppEsteiraJuridica:
             dlg.protocol("WM_DELETE_WINDOW", lambda: _responder(False))
 
         self.root.after(0, _abrir_popup)
-        ev.wait()
+        with automacao.pausar_watchdog_humano():
+            ev.wait()
         return resultado["seguir"]
 
     def _cb_portal_lento_whom(self, dados: dict) -> bool:
@@ -2322,7 +2327,10 @@ class AppEsteiraJuridica:
             dlg.protocol("WM_DELETE_WINDOW", lambda: _responder(True))
 
         self.root.after(0, _abrir_popup)
-        ev.wait()
+        with automacao.pausar_watchdog_humano():
+            ev.wait()
+        if resultado["continuar"]:
+            automacao.estender_limite_watchdog_atual(95.0)
         return resultado["continuar"]
 
     def _cb_solicitar_busca_whom(self, info: dict) -> dict:
@@ -2408,7 +2416,8 @@ class AppEsteiraJuridica:
             dlg.protocol("WM_DELETE_WINDOW", lambda: _responder("pular"))
 
         self.root.after(0, _abrir_popup)
-        ev.wait()
+        with automacao.pausar_watchdog_humano():
+            ev.wait()
         return resposta
 
     def _cb_coletar_xpath_pdf(self, info: dict) -> dict:
@@ -2494,7 +2503,8 @@ class AppEsteiraJuridica:
             dlg.protocol("WM_DELETE_WINDOW", lambda: _responder("pular"))
 
         self.root.after(0, _abrir_popup)
-        ev.wait()
+        with automacao.pausar_watchdog_humano():
+            ev.wait()
         return resposta
 
     def _cb_solicitar_pasta_cliente(self, empresa: str, cnpj: str, modulo: str) -> str:
@@ -2581,7 +2591,8 @@ class AppEsteiraJuridica:
             dlg.protocol("WM_DELETE_WINDOW", _pular)
 
         self.root.after(0, _abrir_popup)
-        ev.wait()
+        with automacao.pausar_watchdog_humano():
+            ev.wait()
         return resultado["caminho"]
 
     def _carregar_preferencias_ui(self):
@@ -3199,6 +3210,9 @@ class AppEsteiraJuridica:
             self.var_status_geral.set("Execução pausada pelo operador.")
 
     def _confirmar_retomada_2fa(self):
+        if getattr(self, "_pausa_wd_2fa_ativa", False):
+            self._pausa_wd_2fa_ativa = False
+            automacao.definir_pausa_humana_watchdog(False)
         self.retomar_event.set()
         self.btn_retomar_2fa.configure(state=tk.DISABLED)
         self.var_status_geral.set("Retomando após 2FA/Captcha...")
@@ -3219,6 +3233,9 @@ class AppEsteiraJuridica:
             self._interromper_imediato()
             return
         if messagebox.askyesno("Parar Esteira", "Deseja interromper a execução atual?"):
+            if getattr(self, "_pausa_wd_2fa_ativa", False):
+                self._pausa_wd_2fa_ativa = False
+                automacao.definir_pausa_humana_watchdog(False)
             self.stop_event.set()
             self.pause_event.clear()
             self.retomar_event.set()
@@ -3229,6 +3246,9 @@ class AppEsteiraJuridica:
         self._interrupcao_forcada_cliques = getattr(self, "_interrupcao_forcada_cliques", 0) + 1
         fechar_tudo = self._interrupcao_forcada_cliques >= 2
 
+        if getattr(self, "_pausa_wd_2fa_ativa", False):
+            self._pausa_wd_2fa_ativa = False
+            automacao.definir_pausa_humana_watchdog(False)
         self.stop_event.set()
         self.pause_event.clear()
         self.retomar_event.set()

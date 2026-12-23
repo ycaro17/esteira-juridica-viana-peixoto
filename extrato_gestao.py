@@ -1613,6 +1613,7 @@ def executar_extrato_gestao(
     if contadores_cb:
         contadores_cb(sucessos, erros)
 
+    processos_travados_ext = []
     if fila_portal and not (stop_event and stop_event.is_set()):
         # Ordena por sistema e UF para reaproveitar abas autenticadas no Whom
         fila_portal.sort(key=lambda x: (svc.ORDEM_SISTEMAS_LOTE.get(x["sistema"].upper(), 99), x["uf"], x["cliente"]))
@@ -1660,6 +1661,14 @@ def executar_extrato_gestao(
 
                 _log(f"[{idx_p}/{len(fila_portal)}] [EXTRATO {it['sistema'].upper()} {it['uf']}] {it['cliente']} | {it['numero_processo']}")
 
+                try:
+                    if not browser.is_connected():
+                        cache_pje.clear()
+                        browser = svc._conectar_edge_cdp(p)
+                        context = browser.contexts[0]
+                except Exception as _e_reconn_ext:
+                    _log(f"  [EXTRATO WATCHDOG AVISO] Falha ao reconectar ao Edge: {_e_reconn_ext}")
+
                 chave_bloco = (it["sistema"], it["uf"])
                 if chave_bloco != bloco_atual:
                     for pg_c in list(cache_pje.values()):
@@ -1681,6 +1690,19 @@ def executar_extrato_gestao(
                     "erro": "",
                 })
 
+                wd_ext = svc.WatchdogProcesso(
+                    limite_seg=svc.TIMEOUT_MAX_PROCESSO_SEG,
+                    stop_event=stop_event,
+                    pause_event=pause_event,
+                    info_proc={
+                        "sistema": it["sistema"],
+                        "uf": it["uf"],
+                        "numero_processo": it["numero_processo"],
+                        "cliente": it["cliente"],
+                        "modulo": "EXTRATO",
+                    },
+                )
+                wd_ext.__enter__()
                 try:
                     if it["sistema"] == "pje":
                         graus = svc._graus_disponiveis_sistema("pje", it["uf"], it["numero_processo"])
@@ -1759,7 +1781,50 @@ def executar_extrato_gestao(
                         if not reg["ultima_mov"]:
                             reg["erro"] = f"Sistema {it['sistema'].upper()} {it['uf']} aguardando consulta via receita."
                 except Exception as e_it:
-                    reg["erro"] = f"Falha na consulta: {e_it}"
+                    if wd_ext.disparado:
+                        reg["erro"] = (
+                            f"Processo travou e excedeu o limite de {svc.TIMEOUT_MAX_PROCESSO_SEG:.0f}s "
+                            "(pulado automaticamente pelo watchdog)."
+                        )
+                    else:
+                        reg["erro"] = f"Falha na consulta: {e_it}"
+                finally:
+                    wd_ext.__exit__(None, None, None)
+
+                if wd_ext.disparado:
+                    cache_pje.clear()
+                    diag_wd = getattr(wd_ext, "diagnostico", None) or {}
+                    ev_wd = svc.registrar_timeout_processo_watchdog(
+                        sistema=it["sistema"],
+                        uf=it["uf"],
+                        grau="1/2",
+                        numero_processo=it["numero_processo"],
+                        cliente=it["cliente"],
+                        tempo_seg=wd_ext.tempo_ativo_disparo,
+                        diag=diag_wd,
+                        fluxo="EXTRATO",
+                    )
+                    reg["erro"] = (
+                        f"Travamento (>60s) | URL: {ev_wd.get('url') or '-'} | "
+                        f"Evidência: {ev_wd.get('txt') or '-'}"
+                    )
+                    processos_travados_ext.append({
+                        "sistema": it["sistema"].upper(),
+                        "uf": it["uf"].upper(),
+                        "cliente": it["cliente"],
+                        "numero_processo": it["numero_processo"],
+                        "tempo_seg": round(float(wd_ext.tempo_ativo_disparo or svc.TIMEOUT_MAX_PROCESSO_SEG), 1),
+                        "url": ev_wd.get("url") or "",
+                        "titulo": diag_wd.get("titulo_principal") or "",
+                        "texto_tela": ev_wd.get("texto_tela") or "",
+                        "diagnostico_abas": diag_wd.get("diagnostico_abas") or [],
+                        "evidencia_txt": ev_wd.get("txt") or "",
+                        "evidencia_print": ev_wd.get("png") or "",
+                    })
+                    _log(
+                        f"  [EXTRATO WATCHDOG 60s] {it['numero_processo']} ({it['sistema'].upper()} {it['uf']}) travou em "
+                        f"{ev_wd.get('url') or '(sem URL)'}; avançando para o próximo. TXT={ev_wd.get('txt') or '-'}"
+                    )
 
                 if reg.get("erro"):
                     erros += 1
@@ -1841,6 +1906,38 @@ def executar_extrato_gestao(
         _log(f"[RELATÓRIO ÚNICO AVISO] Falha ao gerar Excel (2 abas): {e_xlsx_ext}")
     _log(f"[EXTRATO GESTÃO] Planilha web interativa salva em: {caminho_html}")
 
+    if processos_travados_ext:
+        _log("\n=== PROCESSOS QUE TRAVARAM NO EXTRATO (TIMEOUT 60s) ===")
+        linhas_tr_ext = [
+            f"RELATORIO DE TRAVAMENTOS DO EXTRATO (TIMEOUT {svc.TIMEOUT_MAX_PROCESSO_SEG:.0f}s) - {agora_fmt}",
+            "=" * 78,
+        ]
+        for idx_tr, tr_it in enumerate(processos_travados_ext, 1):
+            linha_h = (
+                f"  {idx_tr:02d}. [{tr_it['sistema']}/{tr_it['uf']}] {tr_it['numero_processo']} | "
+                f"{tr_it['cliente']} | {tr_it['tempo_seg']:.1f}s | URL: {tr_it['url'] or '-'}"
+            )
+            _log(linha_h)
+            linhas_tr_ext.append(linha_h)
+            if tr_it.get("titulo"):
+                linhas_tr_ext.append(f"      Título: {tr_it['titulo']}")
+            if tr_it.get("texto_tela"):
+                linhas_tr_ext.append(f"      Tela: {tr_it['texto_tela'][:300]}")
+            if tr_it.get("evidencia_txt"):
+                linhas_tr_ext.append(f"      TXT: {tr_it['evidencia_txt']}")
+            if tr_it.get("evidencia_print"):
+                linhas_tr_ext.append(f"      PNG: {tr_it['evidencia_print']}")
+        try:
+            arq_trav = os.path.join(
+                pasta_dest,
+                f"extrato_travamentos_{datetime.now().strftime('%Y.%m.%d_%H.%M.%S')}.txt",
+            )
+            with open(arq_trav, "w", encoding="utf-8") as f_tr:
+                f_tr.write("\n".join(linhas_tr_ext) + "\n")
+            _log(f"[EXTRATO WATCHDOG] Relatório de travamentos salvo em: {arq_trav}")
+        except Exception as _e_tr:
+            _log(f"[EXTRATO WATCHDOG AVISO] Falha ao gravar arquivo de travamentos: {_e_tr}")
+
     rascunho_aberto = False
     if abrir_outlook and caminho_html:
         rascunho_aberto = abrir_rascunho_outlook(caminho_html, resumo_meta, registros)
@@ -1852,6 +1949,7 @@ def executar_extrato_gestao(
         "caminho_html": caminho_html,
         "caminho_xlsx": caminho_xlsx,
         "rascunho_outlook": rascunho_aberto,
+        "processos_travados": processos_travados_ext,
         "duracao_seg": time.time() - inicio,
     }
 
