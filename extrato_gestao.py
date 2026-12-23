@@ -1709,6 +1709,8 @@ def executar_extrato_gestao(
                         algum_grau_ok = False
                         ultimo_motivo_erro = ""
                         for grau in graus:
+                            if hasattr(svc, "pulsar_watchdog_progresso"):
+                                svc.pulsar_watchdog_progresso(f"Extrato PJe {it['uf']} {grau}G")
                             pg = cache_pje.get(("pje", it["uf"], grau))
                             if pg is None or pg.is_closed():
                                 termo_w, filtro_w, cand_w = svc._obter_parametros_acesso_whom("pje", it["uf"], grau)

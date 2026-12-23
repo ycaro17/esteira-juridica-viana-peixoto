@@ -454,6 +454,16 @@ def consultar_processo_acessai(
             continue
 
         for doc_item in docs:
+            try:
+                import automacao as _svc_ac
+                if getattr(_svc_ac, "watchdog_ativo_expirou", lambda: False)():
+                    raise RuntimeError("TIMEOUT_PROCESSO_60S")
+                if hasattr(_svc_ac, "pulsar_watchdog_progresso"):
+                    _svc_ac.pulsar_watchdog_progresso(f"AcessAI {uf_up}: doc {doc_item.get('codigo') or id_ev}")
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
             cod = doc_item.get("codigo") or f"{id_ev}"
             title_btn = doc_item.get("title_btn") or f"Baixar {cod}"
             pdf_bytes = b""

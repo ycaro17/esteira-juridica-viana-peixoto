@@ -626,6 +626,16 @@ def executar_acao_eproc(
     pdfs_novos = []
     pendentes_revisao_eproc = []
     for item in itens_novos:
+        try:
+            import automacao as _svc_ep
+            if getattr(_svc_ep, "watchdog_ativo_expirou", lambda: False)():
+                raise RuntimeError("TIMEOUT_PROCESSO_60S")
+            if hasattr(_svc_ep, "pulsar_watchdog_progresso"):
+                _svc_ep.pulsar_watchdog_progresso(f"EPROC {sis_label}: evento {item.get('id_num')}")
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
         desc_ev_eproc = str(item.get("descricao") or "").strip()
         if desc_ev_eproc:
             try:
@@ -1936,6 +1946,16 @@ def consultar_processo_eproc_mg(
             continue
 
         for doc in docs:
+            try:
+                import automacao as _svc_ep2
+                if getattr(_svc_ep2, "watchdog_ativo_expirou", lambda: False)():
+                    raise RuntimeError("TIMEOUT_PROCESSO_60S")
+                if hasattr(_svc_ep2, "pulsar_watchdog_progresso"):
+                    _svc_ep2.pulsar_watchdog_progresso(f"EPROC MG: doc {doc.get('nome') or ''}")
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
             href = doc.get("href") or ""
             if not href:
                 continue

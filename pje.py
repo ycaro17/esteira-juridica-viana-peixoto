@@ -3734,6 +3734,8 @@ def consultar_processo_pje(
         if getattr(_svc(), "watchdog_ativo_expirou", lambda: False)():
             raise RuntimeError("TIMEOUT_PROCESSO_60S")
         id_mov = str(mov.get("id") or "").strip()
+        if hasattr(_svc(), "pulsar_watchdog_progresso"):
+            _svc().pulsar_watchdog_progresso(f"PJe {uf} {grau}G: mov {id_mov}")
         desc_mov = mov.get("descricao") or ""
         if not id_mov or id_mov == digitos[:len(id_mov)]:
             anotar("Documento não aberto: movimentação sem ID válido de documento.")

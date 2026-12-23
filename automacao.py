@@ -2693,6 +2693,7 @@ def _ajustar_tela_antes_do_print(page) -> None:
 
 
 TIMEOUT_MAX_PROCESSO_SEG = 60.0
+TIMEOUT_TETO_ABSOLUTO_PROCESSO_SEG = 900.0
 _WATCHDOG_LOCK = threading.Lock()
 _WATCHDOG_ATUAL = None
 _CONTADOR_PAUSA_HUMANA = 0
@@ -2735,6 +2736,16 @@ def estender_limite_watchdog_atual(segundos_extras: float):
     if wd is not None and not getattr(wd, "disparado", False):
         try:
             wd.estender_limite(segundos_extras)
+        except Exception:
+            pass
+
+
+def pulsar_watchdog_progresso(etapa: str = ""):
+    """Zera o contador de inatividade (60s) quando a automação avança para outro arquivo/etapa."""
+    wd = _WATCHDOG_ATUAL
+    if wd is not None and not getattr(wd, "disparado", False):
+        try:
+            wd.pulsar_progresso(etapa)
         except Exception:
             pass
 
@@ -3043,9 +3054,10 @@ def _coletar_diagnostico_e_destravar_edge(
 
 class WatchdogProcesso:
     """
-    Monitora em segundo plano o tempo ativo de cada processo (padrão 60s).
-    Ao estourar, coleta diagnóstico completo do Edge via CDP e fecha a aba travada
-    para destravar o Playwright e avançar automaticamente para o próximo processo.
+    Monitora em segundo plano o tempo sem progresso de cada processo (padrão 60s).
+    A cada documento lido, resumo concluído ou troca de etapa, pulsar_progresso() zera
+    os 60s para não interromper processos grandes; se ficar 60s travado sem avanço
+    (ou exceder o teto máximo de segurança), coleta diagnóstico via CDP e avança.
     """
 
     def __init__(
@@ -3055,16 +3067,23 @@ class WatchdogProcesso:
         pause_event=None,
         porta_cdp: int = 9222,
         info_proc: dict = None,
+        teto_absoluto_seg: float = TIMEOUT_TETO_ABSOLUTO_PROCESSO_SEG,
     ):
         self.limite_seg = float(limite_seg)
+        self.teto_absoluto_seg = float(teto_absoluto_seg or 0.0)
         self.stop_event = stop_event
         self.pause_event = pause_event
         self.porta_cdp = int(porta_cdp)
         self.info_proc = dict(info_proc or {})
         self.disparado = False
         self.tempo_ativo_disparo = 0.0
+        self.tempo_sem_progresso_disparo = 0.0
+        self.motivo_disparo = ""
+        self.ultima_etapa = ""
+        self._qtd_pulsos = 0
         self.diagnostico = {}
         self._tempo_ativo = 0.0
+        self._tempo_sem_progresso = 0.0
         self._stop_wd = threading.Event()
         self._thread = None
         self._lock = threading.Lock()
@@ -3073,6 +3092,13 @@ class WatchdogProcesso:
     def estender_limite(self, segundos_extras: float):
         with self._lock:
             self.limite_seg += float(segundos_extras or 0.0)
+
+    def pulsar_progresso(self, etapa: str = ""):
+        with self._lock:
+            self._tempo_sem_progresso = 0.0
+            self._qtd_pulsos += 1
+            if etapa:
+                self.ultima_etapa = str(etapa)[:180]
 
     def _esta_pausado(self) -> bool:
         if self.pause_event is not None and self.pause_event.is_set():
@@ -3092,18 +3118,34 @@ class WatchdogProcesso:
                 continue
             with self._lock:
                 self._tempo_ativo += dt
-                expirou = self._tempo_ativo >= self.limite_seg
+                self._tempo_sem_progresso += dt
+                expirou_inatividade = self._tempo_sem_progresso >= self.limite_seg
+                expirou_teto = (
+                    self.teto_absoluto_seg > 0
+                    and self._tempo_ativo >= self.teto_absoluto_seg
+                )
+                expirou = expirou_inatividade or expirou_teto
                 tempo_atual = self._tempo_ativo
+                tempo_parado = self._tempo_sem_progresso
                 limite_atual = self.limite_seg
+                etapa_atual = self.ultima_etapa
             if expirou:
                 self.disparado = True
                 self.tempo_ativo_disparo = tempo_atual
+                self.tempo_sem_progresso_disparo = tempo_parado
+                self.motivo_disparo = (
+                    "TETO_ABSOLUTO"
+                    if (expirou_teto and not expirou_inatividade)
+                    else "SEM_PROGRESSO"
+                )
                 sis = str(self.info_proc.get("sistema") or "-").upper()
                 uf = str(self.info_proc.get("uf") or "-").upper()
                 num = str(self.info_proc.get("numero_processo") or "-")
+                info_etapa = f" | etapa={etapa_atual}" if etapa_atual else ""
                 print(
-                    f"\n  [WATCHDOG {limite_atual:.0f}s] Processo travado ({tempo_atual:.1f}s ativos) "
-                    f"em {sis} {uf} | {num}. Coletando dados do navegador e pulando para o próximo..."
+                    f"\n  [WATCHDOG {limite_atual:.0f}s] Processo travado "
+                    f"({tempo_parado:.1f}s sem progresso / {tempo_atual:.1f}s totais) "
+                    f"em {sis} {uf} | {num}{info_etapa}. Coletando dados do navegador e pulando para o próximo..."
                 )
                 self.diagnostico = _coletar_diagnostico_e_destravar_edge(
                     porta_cdp=self.porta_cdp,
@@ -4646,6 +4688,7 @@ def resumir_texto_documento_pje(
     texto_extraido = str(texto_extraido or "").strip()
     if not texto_extraido:
         return ""
+    pulsar_watchdog_progresso(f"Resumindo documento: {tipo_doc or 'Documento'}")
     mod = str(modulo or _MODULO_ATUAL or "").strip().upper()
     if len(texto_extraido) >= 40 and ia_google is not None and ia_google.ia_disponivel():
         try:
@@ -4656,6 +4699,7 @@ def resumir_texto_documento_pje(
                 nome_empresa=nome_empresa,
             )
             if resumo_ia:
+                pulsar_watchdog_progresso(f"Resumo IA concluído: {tipo_doc or 'Documento'}")
                 print(f"  [RESUMO GEMINI] {tipo_doc or 'Documento'} ({len(texto_extraido)} chars) -> {resumo_ia[:140]!r}")
                 return resumo_ia
         except Exception as e_ia:
@@ -5453,6 +5497,7 @@ def ler_conteudo_painel_lateral(
     data_subtitulo = ""
     texto_extraido = ""
     is_scanned = False
+    pulsar_watchdog_progresso(f"Painel lateral {sistema or ''} {uf or ''} ID {id_mov or '-'}")
     caminho_pdf_salvo = ""
     
     try:
@@ -9598,6 +9643,7 @@ def _executar_esteira_com_gui(
                                 repeticao_solicitada = False
 
                                 for grau in graus_consulta:
+                                    pulsar_watchdog_progresso(f"{sistema.upper()} {uf} {grau}G")
                                     if stop_event and stop_event.is_set():
                                         interrompido = True
                                         break
@@ -9942,6 +9988,7 @@ def _executar_esteira_com_gui(
                         ultima_pg_consulta = None
                         prints_por_grau = {}
                         for grau in graus_disponiveis:
+                            pulsar_watchdog_progresso(f"{sistema.upper()} {uf} {grau}G")
                             tentativas_relogin_sessao = 0
                             if stop_event and stop_event.is_set():
                                 interrompido = True
