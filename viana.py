@@ -2264,7 +2264,8 @@ class AppEsteiraJuridica:
         def _abrir_popup():
             dlg = tk.Toplevel(self.root)
             dlg.title("Erro na API Gemini — Fallback")
-            dlg.geometry("600x260")
+            dlg.geometry("660x270")
+            dlg.minsize(640, 260)
             dlg.transient(self.root)
             dlg.grab_set()
 

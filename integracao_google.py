@@ -3,7 +3,9 @@
 
 import json
 import os
+import sys
 import threading
+import time
 from pathlib import Path
 
 from google import genai
@@ -37,13 +39,42 @@ def configurar_callback_erro_ia(callback) -> None:
     _CALLBACK_ERRO_IA = callback
 
 
-def confirmar_fallback_sem_api(etapa: str, erro: Exception) -> bool:
-    """Registra erro da API Gemini e pergunta ao usuário se deseja seguir sem API.
+def _eh_erro_transitorio_ia(erro: Exception) -> bool:
+    """Identifica falhas temporárias de rede/timeout/cota (ex.: 504 DEADLINE_EXCEEDED, 429, 503)."""
+    msg = str(erro or "").upper()
+    sinais = (
+        "504",
+        "DEADLINE_EXCEEDED",
+        "DEADLINE EXPIRED",
+        "503",
+        "UNAVAILABLE",
+        "429",
+        "RESOURCE_EXHAUSTED",
+        "500",
+        "INTERNAL",
+        "TIMEOUT",
+        "TIMED OUT",
+        "CONNECTION",
+        "REMOTEDISCONNECTED",
+        "RESET",
+    )
+    return any(s in msg for s in sinais)
 
-    Retorna True se o usuário optar por seguir sem API (desativando a IA nesta execução).
-    Levanta ErroApiGeminiAbortar se o usuário optar por não seguir.
+
+def confirmar_fallback_sem_api(etapa: str, erro: Exception) -> bool:
+    """Registra erro da API Gemini; em falha temporária usa fallback pontual sem travar a esteira.
+
+    Em falhas persistentes (credencial/permissão/projeto inválido), pergunta ao usuário.
+    Retorna True se deve seguir com fallback local, ou levanta ErroApiGeminiAbortar se cancelar.
     """
     msg_erro = str(erro or "Erro desconhecido na API Gemini").strip()
+    if _eh_erro_transitorio_ia(erro):
+        print(
+            f"  [IA GEMINI AVISO - {etapa}] Falha temporária ({msg_erro[:200]}); "
+            "usando fallback local neste item e mantendo a IA ativa."
+        )
+        return True
+
     print(f"  [ERRO IA GEMINI - {etapa}] {msg_erro}")
     with _lock_erro_ia:
         if not ia_disponivel():
@@ -134,20 +165,45 @@ def _obter_cliente():
             project=projeto,
             location=REGIAO_GEMINI,
             credentials=credenciais,
-            http_options=types.HttpOptions(timeout=45000),
+            http_options=types.HttpOptions(timeout=60000),
         )
         return _cliente
 
 
 def _gerar_json(prompt: str, schema: dict, conteudo=None) -> dict:
-    resposta = _obter_cliente().models.generate_content(
-        model=MODELO_GEMINI,
-        contents=conteudo if conteudo is not None else prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=schema,
-        ),
-    )
+    cliente = _obter_cliente()
+    mod_auto = sys.modules.get("automacao")
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        if mod_auto is not None and hasattr(mod_auto, "pulsar_watchdog_progresso"):
+            try:
+                mod_auto.pulsar_watchdog_progresso("Consultando API Gemini")
+            except Exception:
+                pass
+        try:
+            resposta = cliente.models.generate_content(
+                model=MODELO_GEMINI,
+                contents=conteudo if conteudo is not None else prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=schema,
+                ),
+            )
+            break
+        except Exception as err:
+            ultimo_erro = err
+            if tentativa < 3 and _eh_erro_transitorio_ia(err):
+                espera = 1.5 * tentativa
+                print(
+                    f"  [IA GEMINI RETRY {tentativa}/2] Erro temporário ({str(err)[:120]}); "
+                    f"tentando novamente em {espera:.1f}s..."
+                )
+                time.sleep(espera)
+                continue
+            raise
+    else:
+        if ultimo_erro is not None:
+            raise ultimo_erro
     texto = (resposta.text or "").strip()
     if not texto:
         raise ValueError(f"O Gemini retornou resposta vazia usando {MODELO_GEMINI}.")
