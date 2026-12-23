@@ -472,5 +472,76 @@
         "fallback": {}
       }
     ]
+  },
+  "ESAJ_*_1": {
+    "sistema": "ESAJ",
+    "uf": "*",
+    "grau": "1",
+    "incompleta": false,
+    "sem_mais_movimentacao": false,
+    "tipo_ref_word": "ID",
+    "atualizado_em": "23/12/2026 11:44:27",
+    "passos": [
+      {
+        "acao": "CLICAR",
+        "descricao": "Menu Processos",
+        "xpath": "/html/body/table[3]/tbody/tr/td[1]/ul/li[2]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Submenu Consulta de Processos de 1º Grau",
+        "xpath": "/html/body/table[3]/tbody/tr/td[1]/ul/li[2]/ul/li[1]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "PREENCHER_COMPLETO",
+        "descricao": "Campo do número do processo (1º Grau)",
+        "xpath": "/html/body/div[2]/form/section/div[2]/div/div[1]/div[1]/span[1]/input[1]",
+        "frame_path": [],
+        "fallback": {}
+      }
+    ]
+  },
+  "ESAJ_*_2": {
+    "sistema": "ESAJ",
+    "uf": "*",
+    "grau": "2",
+    "incompleta": false,
+    "sem_mais_movimentacao": false,
+    "tipo_ref_word": "ID",
+    "atualizado_em": "23/12/2026 11:44:27",
+    "passos": [
+      {
+        "acao": "CLICAR",
+        "descricao": "Home do portal",
+        "xpath": "/html/body/div[2]/header/nav/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Menu Consultas",
+        "xpath": "/html/body/div[2]/aside[1]/div/nav/ul/li[1]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "CLICAR",
+        "descricao": "Submenu Consulta de 2º Grau",
+        "xpath": "/html/body/div[2]/aside[1]/div/nav/ul/li[1]/ul/li[2]/a",
+        "frame_path": [],
+        "fallback": {}
+      },
+      {
+        "acao": "PREENCHER_COMPLETO",
+        "descricao": "Campo do número do processo (2º Grau)",
+        "xpath": "/html/body/div[2]/form/section/div[2]/div/div[1]/div[1]/span[1]/input[1]",
+        "frame_path": [],
+        "fallback": {}
+      }
+    ]
   }
 }

@@ -3078,6 +3078,11 @@ def consultar_processo_pje(
 
     print(f"  [PJE {grau}ºG] Abrindo detalhes do processo na timeline...")
     anotar("Clicando no link exato do processo para abrir os detalhes.")
+    url_antes_clique = ""
+    try:
+        url_antes_clique = str(page.url or "")
+    except Exception:
+        pass
     abas_antes = list(page.context.pages)
     aba_detalhes = None
     try:
@@ -3086,8 +3091,10 @@ def consultar_processo_pje(
         aba_detalhes = popup_info.value
         anotar(f"Link abriu nova aba: {getattr(aba_detalhes, 'url', '(URL indisponível)')}.")
     except Exception as e_popup:
-        anotar(f"Não houve nova aba em 6s ({e_popup}); verificando as páginas abertas.")
-        page.wait_for_timeout(700)
+        if getattr(_svc(), "watchdog_ativo_expirou", lambda: False)():
+            raise RuntimeError("TIMEOUT_PROCESSO_60S")
+        anotar(f"Não houve nova aba via JS click ({e_popup}); verificando abas abertas e tentando fallback.")
+        page.wait_for_timeout(500)
         abas_novas = [
             aba
             for aba in page.context.pages
@@ -3097,12 +3104,58 @@ def consultar_processo_pje(
             aba_detalhes = abas_novas[0]
             anotar(f"Nova aba identificada após o timeout: {aba_detalhes.url}.")
         else:
-            motivo = (
-                "O clique no processo não abriu uma nova aba; consulta interrompida "
-                "sem procurar na aba de pesquisa."
-            )
-            anotar(f"{motivo} Abas novas encontradas: {len(abas_novas)}.")
-            return falhar(motivo, page)
+            # Fallback 1: clique real (trusted user gesture) — necessário em portais como TJRO
+            try:
+                link.scroll_into_view_if_needed(timeout=3000)
+                with page.context.expect_page(timeout=8000) as popup_real:
+                    link.click(timeout=5000)
+                aba_detalhes = popup_real.value
+                anotar(f"Link abriu nova aba via clique real do Playwright: {getattr(aba_detalhes, 'url', '')}.")
+            except Exception:
+                if getattr(_svc(), "watchdog_ativo_expirou", lambda: False)():
+                    raise RuntimeError("TIMEOUT_PROCESSO_60S")
+                # Fallback 2: verifica se o portal navegou na mesma aba
+                try:
+                    url_pos = str(page.url or "")
+                except Exception:
+                    url_pos = ""
+                if url_pos and url_pos != url_antes_clique and any(
+                    k in url_pos.lower() for k in ("autos-digitais", "detalhe", "listprocesso")
+                ):
+                    anotar(f"Link navegou na mesma aba ({url_pos}); isolando em nova aba.")
+                    try:
+                        aba_detalhes = page.context.new_page()
+                        aba_detalhes.goto(url_pos, wait_until="domcontentloaded", timeout=15000)
+                        try:
+                            page.go_back(wait_until="domcontentloaded", timeout=10000)
+                        except Exception:
+                            pass
+                    except Exception:
+                        aba_detalhes = None
+                else:
+                    # Fallback 3: Ctrl+Click para abrir nova aba
+                    try:
+                        with page.context.expect_page(timeout=6000) as popup_ctrl:
+                            link.click(modifiers=["Control"], timeout=4000)
+                        aba_detalhes = popup_ctrl.value
+                        anotar(f"Link abriu nova aba via Ctrl+Click: {getattr(aba_detalhes, 'url', '')}.")
+                    except Exception:
+                        pass
+            if aba_detalhes is None:
+                abas_novas_fim = [
+                    aba
+                    for aba in page.context.pages
+                    if not any(aba is anterior for anterior in abas_antes) and not aba.is_closed()
+                ]
+                if len(abas_novas_fim) == 1:
+                    aba_detalhes = abas_novas_fim[0]
+                else:
+                    motivo = (
+                        "O clique no processo não abriu uma nova aba; consulta interrompida "
+                        "sem procurar na aba de pesquisa."
+                    )
+                    anotar(f"{motivo} Abas novas encontradas: {len(abas_novas_fim)}.")
+                    return falhar(motivo, page)
 
     if aba_detalhes is page:
         motivo = "A nova aba do processo não foi identificada; consulta interrompida sem usar a aba de pesquisa."

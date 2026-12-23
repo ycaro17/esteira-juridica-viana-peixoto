@@ -3564,9 +3564,14 @@ def acessar_portal_whom(
         configuracoes_whom = _carregar_configuracao_whom()["tribunais"]
         registro_config_whom = configuracoes_whom.get(chave_config_whom, {})
         registro_ausencia_whom = configuracoes_whom.get(_chave_ausencia_whom(sistema, uf), {})
+        termo_especifico = str(registro_config_whom.get("termo") or "").strip()
         if (
-            registro_ausencia_whom.get("status") == "ausente"
-            or registro_config_whom.get("status") == "ausente"
+            registro_config_whom.get("status") == "ausente"
+            or (
+                not termo_especifico
+                and registro_config_whom.get("status") not in ("aprendido", "corrigido")
+                and registro_ausencia_whom.get("status") == "ausente"
+            )
         ):
             _log_etapa_whom(
                 f"[WHOM] {sistema.upper()} {uf.upper()} ({grau}ºG) marcado como tribunal inexistente; pulando."
