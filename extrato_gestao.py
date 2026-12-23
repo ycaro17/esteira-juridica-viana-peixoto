@@ -1675,7 +1675,7 @@ def executar_extrato_gestao(
     modo_norm = str(modo_inicio or "zero").strip().lower()
     hoje_chk_str = hoje.strftime("%d/%m/%Y")
     chk_ext = _carregar_checkpoint_extrato(hoje_chk_str)
-    if modo_norm in ("zero", "apagar_recomecar", "primeira_vez"):
+    if modo_norm in ("zero", "apagar_recomecar", "primeira_vez", "primeira_vez_hoje"):
         if incluir_rj_fl and incluir_gestao:
             chk_ext["itens"] = {}
         else:
