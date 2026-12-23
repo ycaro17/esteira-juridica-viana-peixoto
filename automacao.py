@@ -2992,6 +2992,16 @@ def acessar_portal_whom(
         print(f"[{horario} +{decorrido:.1f}s] {mensagem}")
 
     termo_busca_original = termo_busca
+    if (
+        not forcar_indisponiveis
+        and sistema
+        and uf
+        and (str(sistema).strip().upper(), str(uf).strip().upper()) in UFS_PULADAS_TEMPORARIAMENTE
+    ):
+        _log_etapa_whom(
+            f"[WHOM] {sistema.upper()} {uf.upper()} já foi pulado pelo usuário nesta execução; avançando."
+        )
+        return _StatusWhom("STATUS_PULAR_TRIBUNAL")
     chave_config_whom = _chave_configuracao_whom(sistema, uf, grau) if sistema and uf else None
     registro_config_whom = {}
     if chave_config_whom:
@@ -3465,45 +3475,61 @@ def acessar_portal_whom(
                     break
 
             try:
-                txt_gateway = pagina_tribunal.locator("body").inner_text(timeout=600) or ""
+                partes_gw = [pagina_tribunal.locator("body").inner_text(timeout=800) or ""]
+                for _fr_gw in pagina_tribunal.frames:
+                    if _fr_gw != pagina_tribunal.main_frame:
+                        try:
+                            partes_gw.append(_fr_gw.locator("body").inner_text(timeout=400) or "")
+                        except Exception:
+                            pass
+                txt_gateway = "\n".join(p for p in partes_gw if p)
             except Exception:
                 txt_gateway = ""
             txt_gw_norm = normalizar_texto(txt_gateway)
             falha_auth_visivel = False
             if (
-                "FALHANAAUTENTICACAO" in txt_gw_norm
-                and "SUPORTETECNICOESPECIALIZADO" in txt_gw_norm
+                not destino_confirmado
+                and "FALHANAAUTENTICACAO" in txt_gw_norm
+                and (
+                    "SUPORTETECNICOESPECIALIZADO" in txt_gw_norm
+                    or "ENTRAREMCONTATO" in txt_gw_norm
+                    or "PROBLEMAPERSISTIR" in txt_gw_norm
+                )
             ):
                 try:
-                    ainda_conectando_visivel = pagina_tribunal.evaluate(
+                    status_dom_auth = pagina_tribunal.evaluate(
                         """() => {
                             const vis = (el) => {
                                 if (!el) return false;
+                                if (el.closest('[aria-hidden="true"]')) return false;
                                 const cs = getComputedStyle(el);
                                 if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return false;
                                 const r = el.getBoundingClientRect();
                                 return r.width > 0 && r.height > 0;
                             };
-                            const cands = Array.from(document.querySelectorAll('h1,h2,h3,p,span,div,button'));
-                            const emProgresso = cands.some(el => vis(el) && (el.innerText || '').toLowerCase().includes('aguarde enquanto conectamos'));
-                            if (emProgresso) return true;
-                            const falhaEl = cands.find(el => (el.innerText || '').trim().toLowerCase() === 'falha na autenticação');
-                            return falhaEl ? !vis(falhaEl) : false;
+                            const cands = Array.from(document.querySelectorAll('h1,h2,h3,h4,p,span,div,button'));
+                            const falhaVis = cands.some(el => {
+                                if (!vis(el)) return false;
+                                const t = (el.innerText || '').trim().toLowerCase();
+                                return t.includes('falha na autenticação') || t.includes('falha na autenticacao');
+                            });
+                            const emProgresso = cands.some(el => {
+                                if (!vis(el) || el.children.length > 2) return false;
+                                const t = (el.innerText || '').toLowerCase();
+                                return t.includes('aguarde enquanto conectamos') || t.includes('criando conexão segura');
+                            });
+                            return { falhaVis, emProgresso };
                         }"""
-                    )
-                    falha_auth_visivel = not bool(ainda_conectando_visivel)
+                    ) or {}
+                    falha_auth_visivel = bool(status_dom_auth.get("falhaVis")) and not bool(status_dom_auth.get("emProgresso"))
                 except Exception:
-                    falha_auth_visivel = False
-            limite_falha_auth = (
-                45.0
-                if any(u in str(termo_busca or "").upper() for u in ("TJCE", "TJMS"))
-                else 30.0
-            )
+                    falha_auth_visivel = True
+            limite_falha_auth = 6.0
             if falha_auth_visivel:
                 if inicio_falha_auth is None:
                     inicio_falha_auth = time.monotonic()
                 elif (time.monotonic() - inicio_falha_auth) >= limite_falha_auth:
-                    if tentativa_auth < 2:
+                    if tentativa_auth < 1:
                         _log_etapa_whom(
                             f"[WHOM RETRY] 'Falha na Autenticação' na {tentativa_auth + 1}ª tentativa para '{termo_busca}'; "
                             "fechando aba e tentando novamente..."
@@ -3513,7 +3539,7 @@ def acessar_portal_whom(
                             page_whom.bring_to_front()
                         except Exception:
                             pass
-                        page_whom.wait_for_timeout(2000)
+                        page_whom.wait_for_timeout(1500)
                         tentar_novamente_auth = True
                         break
                     _log_etapa_whom(
@@ -3532,6 +3558,8 @@ def acessar_portal_whom(
 
             if (
                 not perguntou_lento
+                and not falha_auth_visivel
+                and "FALHANAAUTENTICACAO" not in txt_gw_norm
                 and (time.monotonic() - inicio_espera_portal) >= 60.0
                 and _CALLBACK_PORTAL_LENTO_WHOM is not None
                 and sistema
