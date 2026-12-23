@@ -134,6 +134,7 @@ def _obter_cliente():
             project=projeto,
             location=REGIAO_GEMINI,
             credentials=credenciais,
+            http_options=types.HttpOptions(timeout=45000),
         )
         return _cliente
 

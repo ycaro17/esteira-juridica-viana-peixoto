@@ -1804,6 +1804,52 @@ def _marcar_icone_imprimir_pje(
     return None, False
 
 
+def _extrair_urls_pdf_embed_pje(pagina, id_mov: str = "", exigir_id_mov: bool = False) -> list:
+    """Localiza URLs de PDF embutidas em iframe/embed/object dentro da página do PJe."""
+    urls = []
+    if pagina is None or pagina.is_closed():
+        return urls
+    base_url = str(getattr(pagina, "url", "") or "")
+    try:
+        frames = [pagina.main_frame] + [fr for fr in pagina.frames if fr != pagina.main_frame]
+    except Exception:
+        frames = [pagina]
+    vistos = set()
+    id_str = str(id_mov or "").strip()
+    for fr in frames:
+        if id(fr) in vistos:
+            continue
+        vistos.add(id(fr))
+        try:
+            encontrados = fr.evaluate(
+                r"""() => {
+                    const out = [];
+                    for (const el of document.querySelectorAll('iframe[src], embed[src], object[data]')) {
+                        const raw = (el.getAttribute('src') || el.getAttribute('data') || '').trim();
+                        const abs = (el.src || el.data || raw || '').trim();
+                        if (abs) out.push(abs);
+                    }
+                    return out;
+                }"""
+            ) or []
+        except Exception:
+            continue
+        for raw_u in encontrados:
+            u = str(raw_u or "").split("#")[0].strip()
+            if not u or u.startswith(("about:", "chrome-extension:", "javascript:", "data:")):
+                continue
+            if not u.lower().startswith(("http://", "https://")) and base_url.lower().startswith(("http://", "https://")):
+                u = urllib.parse.urljoin(base_url, u)
+            low = u.lower()
+            if not any(k in low for k in ("documento/download", "binario", "download", ".pdf")):
+                continue
+            if exigir_id_mov and id_str and id_str not in u:
+                continue
+            if u not in urls:
+                urls.append(u)
+    return urls
+
+
 def _gerar_pdf_pagina_print_cdp_pje(pagina) -> tuple:
     """
     Gera os bytes do PDF da página de impressão via CDP Page.printToPDF —
@@ -1814,17 +1860,16 @@ def _gerar_pdf_pagina_print_cdp_pje(pagina) -> tuple:
 
     erros = []
 
-    def _cdp_send(sessao_cdp, metodo_cdp, params_cdp, timeout_ms):
-        try:
-            return sessao_cdp.send(metodo_cdp, params_cdp, timeout=timeout_ms)
-        except TypeError:
-            return sessao_cdp.send(metodo_cdp, params_cdp)
+    def _cdp_send(sessao_cdp, metodo_cdp, params_cdp):
+        return sessao_cdp.send(metodo_cdp, params_cdp)
 
     def _tentar() -> bytes:
         sessao = pagina.context.new_cdp_session(pagina)
+        emulacao_ativada = False
         try:
             try:
-                _cdp_send(sessao, "Emulation.setEmulatedMedia", {"media": "print"}, 10000)
+                _cdp_send(sessao, "Emulation.setEmulatedMedia", {"media": "print"})
+                emulacao_ativada = True
             except Exception:
                 pass
             resultado = _cdp_send(
@@ -1842,11 +1887,15 @@ def _gerar_pdf_pagina_print_cdp_pje(pagina) -> tuple:
                     "marginRight": 0.4,
                     "scale": 1,
                 },
-                60000,
             )
             dados_b64 = resultado.get("data") if isinstance(resultado, dict) else None
             return base64.b64decode(dados_b64) if dados_b64 else b""
         finally:
+            if emulacao_ativada:
+                try:
+                    _cdp_send(sessao, "Emulation.setEmulatedMedia", {"media": ""})
+                except Exception:
+                    pass
             try:
                 sessao.detach()
             except Exception:
@@ -1952,8 +2001,10 @@ def _pdf_de_blob_em_frames(frames, url_blob: str) -> bytes:
     if not str(url_blob or "").startswith("blob:"):
         return b""
     script = r"""async (url) => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 12000);
         try {
-            const resp = await fetch(url);
+            const resp = await fetch(url, { signal: ctrl.signal });
             if (!resp.ok) return '';
             const buf = await resp.arrayBuffer();
             const bytes = new Uint8Array(buf);
@@ -1964,6 +2015,7 @@ def _pdf_de_blob_em_frames(frames, url_blob: str) -> bytes:
             }
             return btoa(bin);
         } catch (e) { return ''; }
+        finally { clearTimeout(timer); }
     }"""
     vistos = set()
     for fr in frames:
@@ -2060,6 +2112,40 @@ def _imprimir_e_ler_movimentacao_pje(
         aba_detalhes.bring_to_front()
     except Exception:
         pass
+    if permitir_painel and id_mov:
+        for url_iframe_painel in _extrair_urls_pdf_embed_pje(aba_detalhes, id_mov=id_mov, exigir_id_mov=True):
+            try:
+                resp_dir = aba_detalhes.context.request.get(url_iframe_painel, timeout=20000)
+                corpo_dir = resp_dir.body() if getattr(resp_dir, "status", 200) < 400 else b""
+                if corpo_dir and len(corpo_dir) <= 25 * 1024 * 1024 and b"%PDF" in corpo_dir[:2048]:
+                    texto_dir = ""
+                    if pypdf is not None:
+                        try:
+                            leitor_dir = pypdf.PdfReader(io.BytesIO(corpo_dir))
+                            total_dir = len(leitor_dir.pages)
+                            idxs_dir = (
+                                list(range(total_dir))
+                                if total_dir <= 25
+                                else sorted(set(list(range(15)) + [total_dir // 2 - 1, total_dir // 2] + list(range(max(0, total_dir - 5), total_dir))))
+                            )
+                            texto_dir = "\n".join(
+                                (leitor_dir.pages[i].extract_text() or "").strip() for i in idxs_dir
+                            ).strip()
+                        except Exception:
+                            texto_dir = ""
+                    caminho_dir = _salvar_pdf_pje(corpo_dir, id_mov, uf, grau)
+                    if caminho_dir:
+                        print(f"  [PJE PRINT ID {id_mov}] PDF salvo (documento, via iframe_painel): {caminho_dir}")
+                    m_dt_dir = re.search(r"\b(\d{2}/\d{2}/\d{4})\b", texto_dir)
+                    resultado["caminho_pdf"] = caminho_dir
+                    resultado["texto"] = texto_dir
+                    resultado["data"] = m_dt_dir.group(1) if m_dt_dir else ""
+                    resultado["ok"] = bool(caminho_dir and texto_dir)
+                    if resultado["ok"] or caminho_dir:
+                        return resultado
+            except Exception:
+                pass
+
     frame_alvo, marcado = _marcar_icone_imprimir_pje(
         aba_detalhes, id_mov, permitir_painel=permitir_painel
     )
@@ -2348,7 +2434,13 @@ def _imprimir_e_ler_movimentacao_pje(
                 try:
                     if getattr(resp_pdf, "status", 200) >= 400:
                         continue
-                    corpo_resp = resp_pdf.body()
+                    url_rp = str(getattr(resp_pdf, "url", "") or "").split("#")[0]
+                    metodo_rp = str(getattr(getattr(resp_pdf, "request", None), "method", "") or "").upper()
+                    if metodo_rp == "GET" and url_rp.lower().startswith(("http://", "https://")):
+                        resp_http = context.request.get(url_rp, timeout=20000)
+                        corpo_resp = resp_http.body() if getattr(resp_http, "status", 200) < 400 else b""
+                    else:
+                        corpo_resp = resp_pdf.body()
                 except Exception:
                     continue
                 if corpo_resp and b"%PDF" in corpo_resp[:2048]:
@@ -2503,6 +2595,17 @@ def _imprimir_e_ler_movimentacao_pje(
                         origem_pdf = "url_pdf"
                 except Exception:
                     pass
+            if not pdf_bytes and not aba_visualizador:
+                for url_ifr in _extrair_urls_pdf_embed_pje(pagina_print, id_mov=id_mov, exigir_id_mov=False):
+                    try:
+                        resp_ifr = context.request.get(url_ifr, timeout=20000)
+                        corpo_ifr = resp_ifr.body() if getattr(resp_ifr, "status", 200) < 400 else b""
+                        if corpo_ifr and len(corpo_ifr) <= 25 * 1024 * 1024 and b"%PDF" in corpo_ifr[:2048]:
+                            pdf_bytes = corpo_ifr
+                            origem_pdf = "iframe_pdf"
+                            break
+                    except Exception:
+                        continue
             if not pdf_bytes and not aba_visualizador:
                 pdf_bytes, erro_cdp = _gerar_pdf_pagina_print_cdp_pje(pagina_print)
                 if pdf_bytes:

@@ -1704,9 +1704,14 @@ def executar_extrato_gestao(
                                 cache_pje[("pje", it["uf"], grau)] = pg
 
                             erros_det = []
+                            ultimo_id_consulta = (
+                                it["word_info"].get("ultimo_id")
+                                if it.get("grupo_aba") == "RJ e FL"
+                                else None
+                            )
                             movs, erro_pje = svc.consultar_processo_pje(
                                 pg, it["numero_processo"], it["uf"], grau,
-                                it["word_info"].get("ultimo_id"),
+                                ultimo_id_consulta,
                                 ultima_data_word=data_corte.strftime("%d/%m/%Y"),
                                 cliente=it["cliente"],
                                 stop_event=stop_event, retomar_event=retomar_event,
